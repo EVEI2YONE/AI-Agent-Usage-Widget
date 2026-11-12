@@ -1,6 +1,6 @@
 # Task T1-engine
 
-Read first: `C:\Users\azva_\Documents\Repos\Usage Widget\.artifacts\conversations\usage-widget-1\scope.md`. It holds the scope, the data facts, the rules and the snapshot contract. Follow it exactly. If this file and scope.md differ, scope.md wins, and say so in your return.
+Read first: `C:\Users\azva_\Documents\Repos\Usage Widget\.conversation-orchestrator\conversations\usage-widget-1\scope.md`. It holds the scope, the data facts, the rules and the snapshot contract. Follow it exactly. If this file and scope.md differ, scope.md wins, and say so in your return.
 
 ## Build
 

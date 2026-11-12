@@ -3,3 +3,13 @@
 
 # Build output of app/build.cmd
 app/UsageWidget.exe
+
+# Local git worktrees created by build agents
+.claude/
+
+# Generated agent run data
+.artifacts/active/
+.artifacts/cache/
+.conversation-orchestrator/conversations/*/briefs/
+.conversation-orchestrator/conversations/*/logs/
+.conversation-orchestrator/conversations/*/returns/

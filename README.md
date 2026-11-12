@@ -68,7 +68,7 @@ For `1w`, `bucketMs` is reported as the nominal 86400000, because local days can
 
 ## Snapshot
 
-`--json` output, schema 1: `schema`, `generatedAt`, `weekStart`, `providers` (`claude`, `codex`, `grok`) and `errors`. Each provider has `id`, `label`, `available`, `newestEventAt`, `windows` (the eight above, in order, each with `tokens`, `total`, `excludingCacheReads`, `events` and `buckets`), `weekly` (`rolling` and `calendar`), `limits` (Codex only, otherwise null) and `diagnostics`. Timestamps are ISO-8601 UTC and token counts are integers. The full contract is in `.artifacts/conversations/usage-widget-1/scope.md`.
+`--json` output, schema 1: `schema`, `generatedAt`, `weekStart`, `providers` (`claude`, `codex`, `grok`) and `errors`. Each provider has `id`, `label`, `available`, `newestEventAt`, `windows` (the eight above, in order, each with `tokens`, `total`, `excludingCacheReads`, `events` and `buckets`), `weekly` (`rolling` and `calendar`), `limits` (Codex only, otherwise null) and `diagnostics`. Timestamps are ISO-8601 UTC and token counts are integers. The full contract is in `.conversation-orchestrator/conversations/usage-widget-1/scope.md`.
 
 An unavailable provider reports `available: false`, eight zero windows, and a note in `diagnostics.notes`.
 

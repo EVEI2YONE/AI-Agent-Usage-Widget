@@ -2,7 +2,7 @@
 
 > Amendment 1 in scope.md supersedes the pin items below. The widget keeps no pin state: no `$.store` key, no Pin or Unpin buttons. Mini tray = the band, drawn whenever a snapshot exists, with an Expand button. Expanded tray = the pane, with a Refresh button only. Read scope.md Amendment 1 before you change anything.
 
-Read first: `C:\Users\azva_\Documents\Repos\Usage Widget\.artifacts\conversations\usage-widget-1\scope.md`. The "Mod behaviour" section and the snapshot contract are what you build against. Follow it exactly. If this file and scope.md differ, scope.md wins, and say so in your return.
+Read first: `C:\Users\azva_\Documents\Repos\Usage Widget\.conversation-orchestrator\conversations\usage-widget-1\scope.md`. The "Mod behaviour" section and the snapshot contract are what you build against. Follow it exactly. If this file and scope.md differ, scope.md wins, and say so in your return.
 
 T1 builds the engine in parallel. Until it exists, test against a fixture that matches the snapshot contract. Do not wait for T1.
 

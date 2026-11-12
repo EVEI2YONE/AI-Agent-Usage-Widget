@@ -3,8 +3,8 @@
 
 /*
  * usage-engine.js: token usage snapshot for Claude Code, Codex and Grok.
- * Node 18 or newer, no dependencies. Reads the provider folders only and
- * writes only its index under .cache/ next to this file.
+ * Node 18 or newer. Reads the provider folders only and writes only its index under .cache/
+ * next to this file. Costs come from usage-pricing.js, which must sit beside this file.
  *
  *   node usage-engine.js --json        [--now <ISO>] [--week-start mon|sun] [--cache <path>]
  *   node usage-engine.js --diagnostics [--now <ISO>] [--week-start mon|sun] [--cache <path>]
@@ -16,13 +16,17 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
+const { loadRateTable, priceUsage, resolveRate } = require('./usage-pricing.js');
 
 const SCHEMA = 1;
-const INDEX_VERSION = 2;
+const ANALYTICS_VERSION = 1;
+const INDEX_VERSION = 3;
 const MINUTE_MS = 60 * 1000;
 const HOUR_MS = 60 * MINUTE_MS;
 const DAY_MS = 24 * HOUR_MS;
 const WEEK_MS = 7 * DAY_MS;
+// The exact relative interval of the mini view. The aligned 15m window keeps its epoch buckets.
+const RECENT_INTERVAL_MS = 15 * MINUTE_MS;
 const PRIMARY_WINDOW_MINUTES = 300;
 const SECONDARY_WINDOW_MINUTES = 10080;
 const LF = 0x0a;
@@ -30,6 +34,18 @@ const CR = 0x0d;
 const PROVIDERS = ['claude', 'codex', 'grok'];
 const LABELS = { claude: 'Claude Code', codex: 'Codex', grok: 'Grok' };
 const DEFAULT_CACHE_LABEL = '.cache/usage-index.json';
+const DEFAULT_RATES_FILE = 'pricing.json';
+const PRICED_PROVIDER = 'claude';
+const CURRENCY = 'USD';
+const UNKNOWN_MODEL = 'unknown';
+const SESSION_KEY_CHARS = 16;
+const SUBAGENT_FOLDER = 'subagents';
+const JSONL_EXT = '.jsonl';
+const BYTE_ORDER_MARK = /^﻿/;
+const COMPONENTS = Object.freeze(['fresh', 'cacheWrite', 'cacheRead', 'output']);
+// Cache-write splits. BROKEN_SPLIT marks a breakdown that contradicts the canonical total.
+const ZERO_SPLIT = Object.freeze({ a5: 0, a1: 0, al: 0, bx: 0 });
+const BROKEN_SPLIT = Object.freeze({ a5: 0, a1: 0, al: 0, bx: 1 });
 
 // Rule 1. calendarDay: each bucket is one local calendar day, starting at local midnight.
 // bucketMs of the calendar-day window is nominal (DST days are 23 or 25 hours long).
@@ -52,6 +68,11 @@ const ZERO_CUM = Object.freeze({ I: 0, C: 0, W: 0, O: 0, T: 0 });
 // Token counts: finite, non-negative integers. Anything else counts as 0.
 function count(v) {
   return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
+}
+
+// The count a record states, or null when it states none or a value that is not a count.
+function explicitCount(v) {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null;
 }
 
 function nonEmpty(v) {
@@ -105,6 +126,68 @@ function toMs(v) {
   return ms;
 }
 
+// ---- attribution -----------------------------------------------------------
+
+// Opaque session key: a hash of the provider and its raw session id. No id or path is stored.
+function sessionKeyOf(provider, rawId) {
+  const raw = nonEmpty(rawId);
+  if (raw === null) return null;
+  return crypto.createHash('sha256').update(`${provider}\n${raw}`).digest('hex').slice(0, SESSION_KEY_CHARS);
+}
+
+function modelOf(ev) {
+  return ev.m || UNKNOWN_MODEL;
+}
+
+function sessionOf(ev) {
+  return ev.s === undefined ? null : ev.s;
+}
+
+// Cache-write attribution of one event. a5 explicit 5m tokens, a1 explicit 1h tokens, al tokens
+// with no duration (priced as 5m, assumed), bx 1 when the breakdown contradicts the canonical
+// total. Zero fields are not stored, so cacheOf reads them back as zero.
+function cacheOf(ev) {
+  return { a5: ev.a5 || 0, a1: ev.a1 || 0, al: ev.al || 0, bx: ev.bx ? 1 : 0 };
+}
+
+function withCache(ev, c) {
+  if (c.a5) ev.a5 = c.a5;
+  if (c.a1) ev.a1 = c.a1;
+  if (c.al) ev.al = c.al;
+  if (c.bx) ev.bx = 1;
+  return ev;
+}
+
+// Splits canonical cache-write tokens w by duration. Explicit 1h is kept. Explicit 5m wins;
+// with only 1h given, the rest is 5m. Any remainder with no duration is 5m and assumed.
+// Explicit 5m and 1h that do not add up to w, or that exceed w, are inconsistent: w stays
+// canonical and the cache-write price is left unpriced.
+function splitCacheWrite(w, detail) {
+  if (w === 0) return ZERO_SPLIT;
+  const e5 = explicitCount(detail.ephemeral_5m_input_tokens);
+  const e1 = explicitCount(detail.ephemeral_1h_input_tokens);
+  if (e5 !== null && e1 !== null && e5 + e1 !== w) return BROKEN_SPLIT;
+  const a1 = e1 === null ? 0 : e1;
+  let a5 = 0;
+  if (e5 !== null) a5 = e5;
+  else if (e1 !== null) a5 = w - a1;
+  const al = w - a1 - a5;
+  if (a1 > w || al < 0) return BROKEN_SPLIT;
+  return { a5, a1, al, bx: 0 };
+}
+
+// A subagent file (<session>/subagents/agent-*.jsonl) belongs to the enclosing session folder.
+function isSubagentFile(file) {
+  return path.basename(path.dirname(file)) === SUBAGENT_FOLDER;
+}
+
+// The session a Claude file belongs to when its record names none: the file name, or for a
+// subagent file the enclosing session folder.
+function claudeFileSession(file) {
+  const name = isSubagentFile(file) ? path.basename(path.dirname(path.dirname(file))) : path.basename(file, JSONL_EXT);
+  return sessionKeyOf('claude', name);
+}
+
 // ---- windows and weeks -----------------------------------------------------
 
 // Bucket starts and ends for one rolling window, ending with the current partial bucket.
@@ -139,20 +222,24 @@ function bucketIndex(spec, bounds, t) {
   return -1;
 }
 
-// events: sorted by time, all at or before nowMs.
-function windowOut(spec, events, nowMs) {
+// Aggregates one rolling window and each of its buckets. Membership and bucket edges are the
+// ones windowBounds and bucketIndex define. pricer is null when the provider has no rates in use.
+function windowAgg(spec, events, nowMs, pricer) {
   const bounds = windowBounds(spec, nowMs);
-  const tokens = zeroTokens();
-  const buckets = bounds.starts.map((s) => ({ start: iso(s), total: 0, excludingCacheReads: 0 }));
-  let n = 0;
+  const total = newAgg(pricer !== null);
+  const buckets = bounds.starts.map(() => newAgg(pricer !== null));
   for (const ev of events) {
     const i = bucketIndex(spec, bounds, ev.t);
     if (i < 0) continue;
-    n++;
-    tallyInto(tokens, ev);
-    buckets[i].total += eventTotal(ev);
-    buckets[i].excludingCacheReads += ev.f + ev.w + ev.o;
+    addToAgg(total, ev, pricer);
+    addToAgg(buckets[i], ev, pricer);
   }
+  return { bounds, total, buckets };
+}
+
+// events: sorted by time, all at or before nowMs. The legacy token shape.
+function windowOut(spec, events, nowMs) {
+  const { bounds, total, buckets } = windowAgg(spec, events, nowMs, null);
   return {
     id: spec.id,
     label: spec.label,
@@ -160,19 +247,23 @@ function windowOut(spec, events, nowMs) {
     count: spec.count,
     start: iso(bounds.start),
     end: iso(nowMs),
-    tokens,
-    total: totalOf(tokens),
-    excludingCacheReads: excludingOf(tokens),
-    events: n,
-    buckets,
+    tokens: { ...total.tokens },
+    total: totalOf(total.tokens),
+    excludingCacheReads: excludingOf(total.tokens),
+    events: total.events,
+    buckets: buckets.map((b, i) => ({
+      start: iso(bounds.starts[i]),
+      total: totalOf(b.tokens),
+      excludingCacheReads: excludingOf(b.tokens),
+    })),
   };
 }
 
-// Claude and Grok: a chain of seven-day windows started by the first event
-// at or after the previous window's end. The last window is the current one.
-function inferredWeek(events, nowMs) {
-  const out = { source: 'inferred', anchorAt: null, resetAt: null, active: false, stale: false, ...summarize([]) };
-  if (events.length === 0) return out;
+// Claude and Grok: a chain of seven-day windows started by the first event at or after the
+// previous window's end. The last window is the current one. members are its events when active.
+function inferredPlan(events, nowMs) {
+  const base = { source: 'inferred', anchorAt: null, resetAt: null, active: false, stale: false };
+  if (events.length === 0) return { base, members: [] };
   let last = null;
   for (let i = 0; i < events.length; ) {
     const anchor = events[i].t;
@@ -182,26 +273,34 @@ function inferredWeek(events, nowMs) {
     last = { anchor, end, from: i, to: j };
     i = j;
   }
-  out.anchorAt = iso(last.anchor);
-  out.resetAt = iso(last.end);
-  out.active = nowMs < last.end;
-  if (out.active) Object.assign(out, summarize(events.slice(last.from, last.to)));
-  return out;
+  base.anchorAt = iso(last.anchor);
+  base.resetAt = iso(last.end);
+  base.active = nowMs < last.end;
+  return { base, members: base.active ? events.slice(last.from, last.to) : [] };
 }
 
-// Codex: the provider's weekly reset. Anchor = resets_at - 7 days.
-function providerWeek(events, lim, nowMs) {
+function inferredWeek(events, nowMs) {
+  const plan = inferredPlan(events, nowMs);
+  return { ...plan.base, ...summarize(plan.members) };
+}
+
+// Codex: the provider's weekly reset. Anchor = resets_at - 7 days. members ignore staleness.
+function providerPlan(events, lim, nowMs) {
   const sec = lim && lim.s ? lim.s : null;
-  const out = { source: 'provider', anchorAt: null, resetAt: null, active: false, stale: true, ...summarize([]) };
-  if (!sec) return out;
+  const base = { source: 'provider', anchorAt: null, resetAt: null, active: false, stale: true };
+  if (!sec) return { base, members: [] };
   const resetMs = sec.r * 1000;
   const anchor = resetMs - WEEK_MS;
-  out.anchorAt = iso(anchor);
-  out.resetAt = iso(resetMs);
-  out.stale = !(resetMs > nowMs);
-  out.active = !out.stale;
-  Object.assign(out, summarize(events.filter((ev) => ev.t >= anchor && ev.t <= nowMs)));
-  return out;
+  base.anchorAt = iso(anchor);
+  base.resetAt = iso(resetMs);
+  base.stale = !(resetMs > nowMs);
+  base.active = !base.stale;
+  return { base, members: events.filter((ev) => ev.t >= anchor && ev.t <= nowMs) };
+}
+
+function providerWeek(events, lim, nowMs) {
+  const plan = providerPlan(events, lim, nowMs);
+  return { ...plan.base, ...summarize(plan.members) };
 }
 
 function calendarStart(nowMs, weekStart) {
@@ -210,10 +309,198 @@ function calendarStart(nowMs, weekStart) {
   return new Date(now.getFullYear(), now.getMonth(), now.getDate() - back).getTime();
 }
 
-function calendarOut(events, nowMs, weekStart) {
+function calendarPlan(events, nowMs, weekStart) {
   const startMs = calendarStart(nowMs, weekStart);
-  const inside = events.filter((ev) => ev.t >= startMs && ev.t <= nowMs);
-  return { startAt: iso(startMs), endAt: iso(nowMs), ...summarize(inside) };
+  return {
+    startAt: iso(startMs),
+    endAt: iso(nowMs),
+    members: events.filter((ev) => ev.t >= startMs && ev.t <= nowMs),
+  };
+}
+
+function calendarOut(events, nowMs, weekStart) {
+  const plan = calendarPlan(events, nowMs, weekStart);
+  return { startAt: plan.startAt, endAt: plan.endAt, ...summarize(plan.members) };
+}
+
+// ---- pricing and aggregates ------------------------------------------------
+
+// Prices one event per cost component through usage-pricing.js. Each component is its own
+// priceUsage call, so the sums stay per event. A cache-write breakdown that contradicts the
+// canonical total is left unpriced.
+function priceEvent(table, ev) {
+  const model = modelOf(ev);
+  const c = cacheOf(ev);
+  return {
+    fresh: priceUsage(table, model, { input: ev.f }),
+    cacheWrite:
+      c.bx === 1
+        ? { usd: null, priced: false, assumption: null, status: null }
+        : priceUsage(table, model, { cacheWrite5m: c.a5, cacheWrite1h: c.a1, cacheWriteLegacy: c.al }),
+    cacheRead: priceUsage(table, model, { cacheRead: ev.r }),
+    output: priceUsage(table, model, { output: ev.o }),
+  };
+}
+
+// One pricer per provider and run. Each event is priced once, however many windows and groups it
+// falls in. statusOf names the rate status of a model, or null when no rate applies to it.
+function createPricer(table) {
+  const memo = new WeakMap();
+  return {
+    of(ev) {
+      let p = memo.get(ev);
+      if (p === undefined) {
+        p = priceEvent(table, ev);
+        memo.set(ev, p);
+      }
+      return p;
+    },
+    statusOf(model) {
+      const resolved = resolveRate(table, model);
+      return resolved === null ? null : resolved.status;
+    },
+  };
+}
+
+function newAgg(priced) {
+  return {
+    priced,
+    events: 0,
+    tokens: zeroTokens(),
+    usd: { fresh: 0, cacheWrite: 0, cacheRead: 0, output: 0 },
+    open: { fresh: false, cacheWrite: false, cacheRead: false, output: false },
+    unpriced: 0,
+    assumed: 0,
+    unknownModel: 0,
+    unknownSession: 0,
+    inconsistent: 0,
+  };
+}
+
+// Adds one event. A component with an unpriced price keeps its sum open (null) and its
+// tokens are counted as unpriced. With no pricer, every component is open.
+function addToAgg(agg, ev, pricer) {
+  const c = cacheOf(ev);
+  const prices = pricer === null ? null : pricer.of(ev);
+  const tokensOf = { fresh: ev.f, cacheWrite: ev.w, cacheRead: ev.r, output: ev.o };
+  agg.events++;
+  tallyInto(agg.tokens, ev);
+  if (c.bx === 1) agg.inconsistent++;
+  if (modelOf(ev) === UNKNOWN_MODEL) agg.unknownModel += eventTotal(ev);
+  if (sessionOf(ev) === null) agg.unknownSession += eventTotal(ev);
+  for (const name of COMPONENTS) {
+    const price = prices === null ? null : prices[name];
+    if (price !== null && price.priced === true) {
+      agg.usd[name] += price.usd;
+      if (name === 'cacheWrite') agg.assumed += c.al;
+    } else {
+      agg.open[name] = true;
+      agg.unpriced += tokensOf[name];
+    }
+  }
+}
+
+function aggregate(events, pricer) {
+  const agg = newAgg(pricer !== null);
+  for (const ev of events) addToAgg(agg, ev, pricer);
+  return agg;
+}
+
+function sumOrNull(values) {
+  return values.every((v) => v !== null) ? values.reduce((a, b) => a + b, 0) : null;
+}
+
+// Monetary view of an aggregate. Every component is null unless all of its events priced.
+// Without rates, the whole cost is n/a and the coverage is incomplete, even for an empty sum.
+function costOut(agg) {
+  const assumedCacheWriteTokens = agg.assumed;
+  if (!agg.priced) {
+    return {
+      currency: CURRENCY,
+      fresh: null,
+      cacheWrite: null,
+      cacheRead: null,
+      output: null,
+      total: null,
+      excludingCacheReads: null,
+      coverage: { complete: false, unpricedTokens: totalOf(agg.tokens), assumedCacheWriteTokens },
+    };
+  }
+  const v = {};
+  for (const name of COMPONENTS) v[name] = agg.open[name] ? null : agg.usd[name];
+  return {
+    currency: CURRENCY,
+    fresh: v.fresh,
+    cacheWrite: v.cacheWrite,
+    cacheRead: v.cacheRead,
+    output: v.output,
+    total: sumOrNull([v.fresh, v.cacheWrite, v.cacheRead, v.output]),
+    excludingCacheReads: sumOrNull([v.fresh, v.cacheWrite, v.output]),
+    coverage: { complete: agg.unpriced === 0, unpricedTokens: agg.unpriced, assumedCacheWriteTokens },
+  };
+}
+
+function ratio(part, whole) {
+  return whole > 0 ? part / whole : null;
+}
+
+// Token shares are the top-level fields; the cost shares sit under cost and need complete dollars.
+function efficiencyOut(tokens, cost) {
+  const inputSide = tokens.fresh + tokens.cacheWrite + tokens.cacheRead;
+  const costInput =
+    cost.fresh === null || cost.cacheWrite === null || cost.cacheRead === null
+      ? null
+      : cost.fresh + cost.cacheWrite + cost.cacheRead;
+  return {
+    cacheReadShare: ratio(tokens.cacheRead, inputSide),
+    outputShare: ratio(tokens.output, totalOf(tokens)),
+    cost: {
+      cacheReadShare: costInput === null ? null : ratio(cost.cacheRead, costInput),
+      outputShare: cost.total === null ? null : ratio(cost.output, cost.total),
+    },
+  };
+}
+
+// A metric: tokens, totals, event count, monetary view and efficiency.
+function metricOut(agg) {
+  const tokens = { ...agg.tokens };
+  const cost = costOut(agg);
+  return {
+    tokens,
+    total: totalOf(tokens),
+    excludingCacheReads: excludingOf(tokens),
+    events: agg.events,
+    cost,
+    efficiency: efficiencyOut(tokens, cost),
+  };
+}
+
+function compareKeys(a, b) {
+  if (a === b) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  return a < b ? -1 : 1;
+}
+
+// Groups events by key. Each group keeps its aggregate, first and last times and its models.
+// Groups are sorted by total tokens, largest first; a null key sorts last among equal totals.
+function groupEvents(events, keyOf, pricer) {
+  const groups = new Map();
+  for (const ev of events) {
+    const key = keyOf(ev);
+    let g = groups.get(key);
+    if (g === undefined) {
+      g = { key, agg: newAgg(pricer !== null), first: ev.t, last: ev.t, models: new Set() };
+      groups.set(key, g);
+    }
+    addToAgg(g.agg, ev, pricer);
+    g.first = Math.min(g.first, ev.t);
+    g.last = Math.max(g.last, ev.t);
+    g.models.add(modelOf(ev));
+  }
+  return [...groups.values()].sort(
+    (a, b) => totalOf(b.agg.tokens) - totalOf(a.agg.tokens) || compareKeys(a.key, b.key)
+  );
 }
 
 // ---- Codex limits ----------------------------------------------------------
@@ -280,6 +567,18 @@ function advanceCodex(cx, cur) {
   return { f, w: dW, r: dC, o: dO };
 }
 
+// A session_meta record names the session; a turn_context record names the model. Each applies
+// to the token deltas that follow it. Neither changes the cumulative baseline.
+function noteCodexSession(cx, payload) {
+  const id = payload && typeof payload === 'object' ? sessionKeyOf('codex', payload.id) : null;
+  if (id !== null) cx.session = id;
+}
+
+function noteCodexModel(cx, payload) {
+  const model = payload && typeof payload === 'object' ? nonEmpty(payload.model) : null;
+  if (model !== null) cx.model = model;
+}
+
 // ---- JSONL reading ---------------------------------------------------------
 
 // Calls onLine(buffer) for each complete, non-blank line in bytes [from, to).
@@ -311,9 +610,13 @@ function scanRange(fd, from, to, onLine) {
   return from + last + 1;
 }
 
-function newJsonlUnit(provider) {
+function newJsonlUnit(provider, file) {
   const unit = { size: 0, mtimeMs: 0, offset: 0, lines: 0, usage: 0, parseErrors: 0, noTime: 0, events: [] };
-  if (provider === 'codex') unit.cx = { last: null, retiredT: 0, normT: 0, resets: 0, lim: null };
+  if (provider === 'codex') unit.cx = { last: null, retiredT: 0, normT: 0, resets: 0, lim: null, model: null, session: null };
+  if (provider === 'claude') {
+    unit.sid = claudeFileSession(file);
+    unit.joins = isSubagentFile(file);
+  }
   return unit;
 }
 
@@ -327,7 +630,8 @@ function parseLine(lineBuf, unit) {
   }
 }
 
-// Claude: one event per usage record. Dedupe happens in dedupeClaude.
+// Claude: one event per usage record. Dedupe happens in dedupeClaude. A record without its own
+// sessionId joins the session of its file (the parent session, for a subagent file).
 function ingestClaude(lineBuf, unit) {
   const rec = parseLine(lineBuf, unit);
   if (rec === undefined) return;
@@ -340,23 +644,37 @@ function ingestClaude(lineBuf, unit) {
     unit.noTime++;
     return;
   }
+  const w = count(usage.cache_creation_input_tokens);
+  const detail = usage.cache_creation && typeof usage.cache_creation === 'object' ? usage.cache_creation : {};
   const ev = {
     t,
     f: count(usage.input_tokens),
-    w: count(usage.cache_creation_input_tokens),
+    w,
     r: count(usage.cache_read_input_tokens),
     o: count(usage.output_tokens),
+    m: nonEmpty(msg.model) || UNKNOWN_MODEL,
+    s: unit.joins ? unit.sid : sessionKeyOf('claude', rec.sessionId) || unit.sid,
   };
+  withCache(ev, splitCacheWrite(w, detail));
   const key = nonEmpty(msg.id) || nonEmpty(rec.requestId);
   if (key) ev.k = key;
   unit.events.push(ev);
 }
 
-// Codex: deltas of the cumulative total_token_usage, one event per token_count record.
+// Codex: deltas of the cumulative total_token_usage, one event per token_count record. Each delta
+// carries the model and session that were current when it was read.
 function ingestCodex(lineBuf, unit) {
   const rec = parseLine(lineBuf, unit);
-  if (rec === undefined) return;
-  const payload = rec && typeof rec === 'object' && rec.type === 'event_msg' ? rec.payload : null;
+  if (rec === undefined || !rec || typeof rec !== 'object') return;
+  if (rec.type === 'session_meta') {
+    noteCodexSession(unit.cx, rec.payload);
+    return;
+  }
+  if (rec.type === 'turn_context') {
+    noteCodexModel(unit.cx, rec.payload);
+    return;
+  }
+  const payload = rec.type === 'event_msg' ? rec.payload : null;
   if (!payload || typeof payload !== 'object' || payload.type !== 'token_count') return;
   const t = Date.parse(rec.timestamp);
   const hasTime = Number.isFinite(t);
@@ -372,13 +690,21 @@ function ingestCodex(lineBuf, unit) {
     unit.noTime++;
     return;
   }
-  unit.events.push({ t, f: delta.f, w: delta.w, r: delta.r, o: delta.o });
+  unit.events.push({
+    t,
+    f: delta.f,
+    w: delta.w,
+    r: delta.r,
+    o: delta.o,
+    m: unit.cx.model || UNKNOWN_MODEL,
+    s: unit.cx.session,
+  });
 }
 
 // Reads a JSONL file from its last complete line when it only grew; otherwise from the start.
 function readJsonlUnit(provider, file, st, prev, ctx) {
   const grew = prev !== null && st.size > prev.size && prev.offset <= prev.size;
-  const unit = grew ? prev : newJsonlUnit(provider);
+  const unit = grew ? prev : newJsonlUnit(provider, file);
   const from = grew ? prev.offset : 0;
   const ingest = provider === 'codex' ? ingestCodex : ingestClaude;
   let fd;
@@ -403,18 +729,20 @@ function readJsonlUnit(provider, file, st, prev, ctx) {
 
 // ---- Grok ------------------------------------------------------------------
 
-function pushGrok(unit, t, cur) {
+function pushGrok(unit, t, cur, attr) {
   if (cur.I + cur.C + cur.W + cur.O === 0) return;
   if (!Number.isFinite(t)) {
     unit.noTime++;
     return;
   }
-  unit.events.push({ t, f: Math.max(0, cur.I - cur.C - cur.W), w: cur.W, r: cur.C, o: cur.O });
+  unit.events.push({ t, f: Math.max(0, cur.I - cur.C - cur.W), w: cur.W, r: cur.C, o: cur.O, m: attr.m, s: attr.s });
 }
 
 // Grok: one usage.json per session. Each turn is one event at its endedAt.
 // Session totals that the turns do not cover are placed at updatedAt (approx).
 // events.jsonl is not read: its turn_ended records carry no turn number.
+// Model: a turn's own model, else the session's explicit model, else UNKNOWN_MODEL. The
+// remainder takes the session's model only when no turn names a different one.
 function readGrokUnit(file, st, ctx) {
   const unit = { size: st.size, mtimeMs: st.mtimeMs, offset: 0, lines: 0, usage: 0, parseErrors: 0, noTime: 0, approx: 0, chk: 0, events: [] };
   let text;
@@ -426,7 +754,7 @@ function readGrokUnit(file, st, ctx) {
   }
   let doc;
   try {
-    doc = JSON.parse(text.replace(/^﻿/, ''));
+    doc = JSON.parse(text.replace(BYTE_ORDER_MARK, ''));
   } catch (err) {
     unit.parseErrors = 1;
     return unit;
@@ -438,6 +766,10 @@ function readGrokUnit(file, st, ctx) {
   const session = doc.session && typeof doc.session === 'object' ? doc.session : {};
   const turns = Array.isArray(doc.turns) ? doc.turns : [];
   const updatedAt = Date.parse(doc.updatedAt);
+  // The session folder names the session when usage.json carries no sessionId.
+  const sessionKey = sessionKeyOf('grok', nonEmpty(doc.sessionId) || path.basename(path.dirname(file)));
+  const sessionModel = nonEmpty(session.model);
+  let remainderModel = sessionModel;
   const sum = { I: 0, C: 0, W: 0, O: 0 };
   for (const turn of turns) {
     if (!turn || typeof turn !== 'object') continue;
@@ -449,12 +781,14 @@ function readGrokUnit(file, st, ctx) {
     };
     unit.usage++;
     for (const k of Object.keys(sum)) sum[k] += cur[k];
+    const turnModel = nonEmpty(turn.model);
+    if (turnModel !== null && sessionModel !== null && turnModel !== sessionModel) remainderModel = null;
     let t = Date.parse(turn.endedAt);
     if (!Number.isFinite(t)) {
       unit.approx++;
       t = updatedAt;
     }
-    pushGrok(unit, t, cur);
+    pushGrok(unit, t, cur, { m: turnModel || sessionModel || UNKNOWN_MODEL, s: sessionKey });
   }
   const totals = { I: session.inputTokens, C: session.cachedReadTokens, W: session.cacheCreationTokens, O: session.outputTokens };
   const rem = { I: 0, C: 0, W: 0, O: 0 };
@@ -466,7 +800,7 @@ function readGrokUnit(file, st, ctx) {
   }
   if (rem.I + rem.C + rem.W + rem.O > 0) {
     unit.approx++;
-    pushGrok(unit, updatedAt, rem);
+    pushGrok(unit, updatedAt, rem, { m: remainderModel || UNKNOWN_MODEL, s: sessionKey });
   }
   unit.checked = 1;
   unit.chk = mismatch ? 1 : 0;
@@ -475,35 +809,101 @@ function readGrokUnit(file, st, ctx) {
 
 // ---- Claude dedupe ---------------------------------------------------------
 
-// One API response can appear on several lines with the same message.id. Each id counts once.
-// Where the copies disagree (streamed output_tokens), the field-wise maximum is used and the
-// time is the earliest copy.
+// One API response can appear on several lines, in several files, with the same message.id.
+// Each id counts once. Tokens: the field-wise maximum, at the earliest time. Model and session:
+// one known value is kept; conflicting known values become unknown and are counted. Cache
+// duration: taken from the copies whose canonical cache-write total is the merged total.
+function mergeTokens(copies) {
+  const first = copies[0];
+  const out = { t: first.t, f: first.f, w: first.w, r: first.r, o: first.o, differs: false };
+  for (const ev of copies) {
+    if (ev.f !== first.f || ev.w !== first.w || ev.r !== first.r || ev.o !== first.o) out.differs = true;
+    out.t = Math.min(out.t, ev.t);
+    out.f = Math.max(out.f, ev.f);
+    out.w = Math.max(out.w, ev.w);
+    out.r = Math.max(out.r, ev.r);
+    out.o = Math.max(out.o, ev.o);
+  }
+  return out;
+}
+
+function mergeModel(copies) {
+  const known = new Set(copies.map(modelOf).filter((m) => m !== UNKNOWN_MODEL));
+  if (known.size === 1) return { m: [...known][0], conflict: 0 };
+  return { m: UNKNOWN_MODEL, conflict: known.size > 1 ? 1 : 0 };
+}
+
+function mergeSession(copies) {
+  const known = new Set(copies.map(sessionOf).filter((s) => s !== null));
+  if (known.size === 1) return { s: [...known][0], conflict: 0 };
+  return { s: null, conflict: known.size > 1 ? 1 : 0 };
+}
+
+function isAssumedOnly(split, w) {
+  return split.a5 === 0 && split.a1 === 0 && split.al === w && split.bx === 0;
+}
+
+function splitSignature(split) {
+  return `${split.a5}/${split.a1}/${split.al}/${split.bx}`;
+}
+
+// A copy with no breakdown yields to explicit ones. Two different explicit splits conflict, and
+// the cache-write cost is then n/a.
+function mergeCache(copies, w) {
+  if (w === 0) return { split: ZERO_SPLIT, conflict: 0 };
+  const atTotal = copies.filter((c) => c.w === w).map(cacheOf);
+  const explicit = new Map();
+  for (const split of atTotal) {
+    if (!isAssumedOnly(split, w)) explicit.set(splitSignature(split), split);
+  }
+  if (explicit.size === 1) return { split: [...explicit.values()][0], conflict: 0 };
+  if (explicit.size > 1) return { split: BROKEN_SPLIT, conflict: 1 };
+  return { split: atTotal[0], conflict: 0 };
+}
+
+function mergeCopies(copies) {
+  const tokens = mergeTokens(copies);
+  const model = mergeModel(copies);
+  const session = mergeSession(copies);
+  const cache = mergeCache(copies, tokens.w);
+  const event = withCache(
+    { t: tokens.t, f: tokens.f, w: tokens.w, r: tokens.r, o: tokens.o, m: model.m, s: session.s },
+    cache.split
+  );
+  return {
+    event,
+    differs: tokens.differs,
+    conflicts: { models: model.conflict, sessions: session.conflict, cacheDurations: cache.conflict },
+  };
+}
+
 function dedupeClaude(events) {
   const byKey = new Map();
-  const out = [];
-  let differing = 0;
+  const groups = [];
   for (const ev of events) {
     if (ev.k === undefined) {
-      out.push({ t: ev.t, f: ev.f, w: ev.w, r: ev.r, o: ev.o });
+      groups.push([ev]);
       continue;
     }
-    const g = byKey.get(ev.k);
-    if (!g) {
-      byKey.set(ev.k, { t: ev.t, f: ev.f, w: ev.w, r: ev.r, o: ev.o, differs: false });
-      continue;
+    let g = byKey.get(ev.k);
+    if (g === undefined) {
+      g = [];
+      byKey.set(ev.k, g);
+      groups.push(g);
     }
-    if (ev.f !== g.f || ev.w !== g.w || ev.r !== g.r || ev.o !== g.o) g.differs = true;
-    g.t = Math.min(g.t, ev.t);
-    g.f = Math.max(g.f, ev.f);
-    g.w = Math.max(g.w, ev.w);
-    g.r = Math.max(g.r, ev.r);
-    g.o = Math.max(g.o, ev.o);
+    g.push(ev);
   }
-  for (const g of byKey.values()) {
-    if (g.differs) differing++;
-    out.push({ t: g.t, f: g.f, w: g.w, r: g.r, o: g.o });
-  }
-  return { events: out, duplicates: events.length - out.length, differing };
+  const conflicts = { models: 0, sessions: 0, cacheDurations: 0 };
+  let differing = 0;
+  const out = groups.map((copies) => {
+    const merged = mergeCopies(copies);
+    if (merged.differs) differing++;
+    conflicts.models += merged.conflicts.models;
+    conflicts.sessions += merged.conflicts.sessions;
+    conflicts.cacheDurations += merged.conflicts.cacheDurations;
+    return merged.event;
+  });
+  return { events: out, duplicates: events.length - out.length, differing, conflicts };
 }
 
 // ---- discovery and the index -----------------------------------------------
@@ -542,7 +942,7 @@ function walkJsonl(dir, ctx, out) {
   for (const entry of listDir(dir, ctx)) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) walkJsonl(full, ctx, out);
-    else if (entry.isFile() && entry.name.endsWith('.jsonl')) out.push(full);
+    else if (entry.isFile() && entry.name.endsWith(JSONL_EXT)) out.push(full);
   }
   return out;
 }
@@ -613,6 +1013,7 @@ function emptyDoc() {
   return { version: INDEX_VERSION, providers };
 }
 
+// An index of another version (for example 2) is rebuilt from the data, not treated as an error.
 function loadIndex(cachePath) {
   if (cachePath === null) return { doc: emptyDoc(), status: 'off' };
   let text;
@@ -622,7 +1023,7 @@ function loadIndex(cachePath) {
     return { doc: emptyDoc(), status: err.code === 'ENOENT' ? 'new' : 'rebuilt' };
   }
   try {
-    const doc = JSON.parse(text.replace(/^﻿/, ''));
+    const doc = JSON.parse(text.replace(BYTE_ORDER_MARK, ''));
     const valid =
       doc &&
       doc.version === INDEX_VERSION &&
@@ -681,6 +1082,14 @@ function resolveRoots(custom) {
   };
 }
 
+// Rates come from the injected table when a caller gives one (tests), otherwise from the
+// project's pricing.json. A missing or invalid file gives an empty table and a diagnostic.
+function resolveRates(options) {
+  if (options.rateTable !== undefined) return { table: options.rateTable, diagnostic: null };
+  const file = options.ratesPath === undefined ? path.join(__dirname, DEFAULT_RATES_FILE) : options.ratesPath;
+  return loadRateTable(file);
+}
+
 // ---- per-provider pipeline -------------------------------------------------
 
 function collect(id, units) {
@@ -710,19 +1119,25 @@ function collect(id, units) {
   return acc;
 }
 
-function buildProvider(id, acc, ctx, found, roots, nowMs, weekStart, failed) {
+function noConflicts() {
+  return { models: 0, sessions: 0, cacheDurations: 0 };
+}
+
+function buildProvider(id, acc, ctx, found, roots, nowMs, weekStart, failed, rates) {
   const notes = [];
   const checks = [];
   const available = acc.files > 0;
   let events = acc.events;
   let duplicates = 0;
   let differing = 0;
+  let conflicts = noConflicts();
 
   if (id === 'claude') {
     const d = dedupeClaude(events);
     events = d.events;
     duplicates = d.duplicates;
     differing = d.differing;
+    conflicts = d.conflicts;
     const ok = acc.usage === events.length + duplicates + acc.noTime;
     checks.push({
       ok,
@@ -752,19 +1167,21 @@ function buildProvider(id, acc, ctx, found, roots, nowMs, weekStart, failed) {
   const visible = events.filter((ev) => ev.t <= nowMs);
   if (visible.length < events.length) notes.push(`${fmtInt(events.length - visible.length)} event(s) after --now ignored`);
 
-  let rolling;
+  let rollingPlan;
   let limits = null;
   if (id === 'codex') {
     const lim = pickLimit(acc.limits, nowMs);
     limits = limitsOut(lim, nowMs);
-    rolling = providerWeek(visible, lim, nowMs);
+    rollingPlan = providerPlan(visible, lim, nowMs);
     if (!lim) notes.push('no rate_limits record found; limits and the weekly reset are unknown');
     else if (!lim.s) notes.push('latest rate_limits record has no secondary (weekly) window; the weekly reset is unknown');
     if (limits && limits.stale) notes.push('Codex limits are stale: a reset time has passed');
   } else {
-    rolling = inferredWeek(visible, nowMs);
-    if (!rolling.active && rolling.anchorAt) notes.push('rolling week not active: the next usage starts a new window');
+    rollingPlan = inferredPlan(visible, nowMs);
+    if (!rollingPlan.base.active && rollingPlan.base.anchorAt) notes.push('rolling week not active: the next usage starts a new window');
   }
+  const rolling = { ...rollingPlan.base, ...summarize(rollingPlan.members) };
+  const calendar = calendarPlan(visible, nowMs, weekStart);
 
   for (const check of checks) {
     if (!check.ok) notes.push(`CHECK FAILED: ${check.text}`);
@@ -775,6 +1192,10 @@ function buildProvider(id, acc, ctx, found, roots, nowMs, weekStart, failed) {
   else if (!found.present) notes.push(`data root ${roots.names[id]} not found`);
   else if (!available) notes.push(`no usage files under ${roots.names[id]}`);
 
+  const pricing = pricingOut(id, rates);
+  const pricer = pricing.status === 'loaded' && available ? createPricer(rates.table) : null;
+  const analytics = analyticsOut({ id, available, visible, nowMs, pricer, pricing, rollingPlan, calendar, conflicts });
+
   return {
     provider: {
       id,
@@ -782,7 +1203,7 @@ function buildProvider(id, acc, ctx, found, roots, nowMs, weekStart, failed) {
       available,
       newestEventAt: visible.length ? iso(visible[visible.length - 1].t) : null,
       windows: WINDOWS.map((spec) => windowOut(spec, visible, nowMs)),
-      weekly: { rolling, calendar: calendarOut(visible, nowMs, weekStart) },
+      weekly: { rolling, calendar: { startAt: calendar.startAt, endAt: calendar.endAt, ...summarize(calendar.members) } },
       limits,
       diagnostics: {
         files: acc.files,
@@ -795,6 +1216,7 @@ function buildProvider(id, acc, ctx, found, roots, nowMs, weekStart, failed) {
         timeSource: acc.approx > 0 ? 'approx' : 'exact',
         notes,
       },
+      analytics,
     },
     detail: {
       roots: roots.names[id],
@@ -805,27 +1227,130 @@ function buildProvider(id, acc, ctx, found, roots, nowMs, weekStart, failed) {
   };
 }
 
-function runProvider(id, roots, indexProviders, nowMs, weekStart) {
+function runProvider(id, roots, indexProviders, nowMs, weekStart, rates) {
   const ctx = { unreadable: new Map(), noUsageFolders: 0, overlap: 0 };
   const found = discover(id, roots.dirs[id], ctx);
   const prevUnits = indexProviders[id].units;
   const { units, dirty } = refreshUnits(id, found.files, prevUnits, ctx);
   indexProviders[id] = { units };
-  const built = buildProvider(id, collect(id, units), ctx, found, roots, nowMs, weekStart, false);
+  const built = buildProvider(id, collect(id, units), ctx, found, roots, nowMs, weekStart, false, rates);
   return { ...built, dirty };
+}
+
+// ---- analytics -------------------------------------------------------------
+
+// Pricing status of a provider. Only Claude has rates in use.
+function pricingOut(id, rates) {
+  if (id !== PRICED_PROVIDER) return { status: 'not-applicable', diagnostic: null };
+  if (rates.diagnostic === null) return { status: 'loaded', diagnostic: null };
+  return { status: 'unavailable', diagnostic: rates.diagnostic };
+}
+
+function windowAnalytics(spec, events, nowMs, pricer) {
+  const { bounds, total, buckets } = windowAgg(spec, events, nowMs, pricer);
+  return {
+    id: spec.id,
+    label: spec.label,
+    start: iso(bounds.start),
+    end: iso(nowMs),
+    ...metricOut(total),
+    buckets: buckets.map((b, i) => ({
+      start: iso(bounds.starts[i]),
+      total: totalOf(b.tokens),
+      excludingCacheReads: excludingOf(b.tokens),
+      cost: costOut(b),
+    })),
+  };
+}
+
+// Coverage diagnostics. Every note says why a sum is incomplete or an assumption applies.
+function coverageOut(input) {
+  const { id, available, pricing, total, conflicts } = input;
+  const cost = costOut(total);
+  const notes = [];
+  if (pricing.status === 'unavailable') notes.push(`${pricing.diagnostic}; Claude costs are n/a`);
+  if (pricing.status === 'not-applicable') notes.push(`${LABELS[id]} has no rates in use; costs are n/a`);
+  if (!available) notes.push('no usage data; costs are n/a');
+  if (pricing.status !== 'not-applicable' && total.unknownModel > 0) {
+    notes.push(`${fmtInt(total.unknownModel)} token(s) on unknown models are unpriced`);
+  }
+  if (total.inconsistent > 0) {
+    notes.push(`${fmtInt(total.inconsistent)} event(s) with an inconsistent cache-write breakdown: cache-write cost is n/a`);
+  }
+  if (total.assumed > 0) {
+    notes.push(`${fmtInt(total.assumed)} cache-write token(s) without a 5m/1h breakdown priced at the 5m rate (assumed)`);
+  }
+  if (conflicts.models > 0) notes.push(`${fmtInt(conflicts.models)} message.id group(s) with conflicting models counted as unknown`);
+  if (conflicts.sessions > 0) notes.push(`${fmtInt(conflicts.sessions)} message.id group(s) with conflicting sessions counted as unknown`);
+  if (conflicts.cacheDurations > 0) {
+    notes.push(`${fmtInt(conflicts.cacheDurations)} message.id group(s) with conflicting cache-duration breakdowns: cache-write cost is n/a`);
+  }
+  return {
+    complete: cost.coverage.complete,
+    unpricedTokens: cost.coverage.unpricedTokens,
+    assumedCacheWriteTokens: total.assumed,
+    unknownModelTokens: total.unknownModel,
+    unknownSessionTokens: total.unknownSession,
+    inconsistentCacheEvents: total.inconsistent,
+    conflicts: { ...conflicts },
+    notes,
+  };
+}
+
+// The analytics block: every aggregate is built from the same visible events, so the models,
+// sessions, windows and weekly metrics reconcile with the provider totals.
+function analyticsOut(input) {
+  const { id, available, visible, nowMs, pricer, pricing, rollingPlan, calendar, conflicts } = input;
+  const total = aggregate(visible, pricer);
+  const recentFrom = nowMs - RECENT_INTERVAL_MS;
+  const recent = aggregate(visible.filter((ev) => ev.t >= recentFrom && ev.t <= nowMs), pricer);
+  const modelGroups = groupEvents(visible, modelOf, pricer);
+  const sessionGroups = groupEvents(visible, sessionOf, pricer);
+  return {
+    version: ANALYTICS_VERSION,
+    pricing,
+    total: metricOut(total),
+    recent15m: { start: iso(recentFrom), end: iso(nowMs), ...metricOut(recent) },
+    windows: WINDOWS.map((spec) => windowAnalytics(spec, visible, nowMs, pricer)),
+    weekly: {
+      rolling: { ...rollingPlan.base, ...metricOut(aggregate(rollingPlan.members, pricer)) },
+      calendar: {
+        startAt: calendar.startAt,
+        endAt: calendar.endAt,
+        ...metricOut(aggregate(calendar.members, pricer)),
+      },
+    },
+    models: modelGroups.map((g) => ({
+      model: g.key,
+      pricingStatus: pricer === null ? null : pricer.statusOf(g.key),
+      ...metricOut(g.agg),
+    })),
+    sessions: sessionGroups.map((g) => ({
+      sessionKey: g.key,
+      firstAt: iso(g.first),
+      lastAt: iso(g.last),
+      models: [...g.models].sort(),
+      ...metricOut(g.agg),
+    })),
+    sessionCount: sessionGroups.filter((g) => g.key !== null).length,
+    coverage: coverageOut({ id, available, pricing, total, conflicts }),
+  };
 }
 
 // ---- entry point -----------------------------------------------------------
 
 // options: now (ms, Date or ISO string; default now), weekStart ('mon' | 'sun'),
 // cachePath (default <folder>/.cache/usage-index.json; null disables the index),
-// roots ({ claude, codex, grok } folders; tests use this).
+// roots ({ claude, codex, grok } folders; tests use this), rateTable (an injected table of
+// the usage-pricing.js shape; tests use this) or ratesPath (a pricing file; default pricing.json
+// beside this file).
 function run(options = {}) {
   const nowMs = toMs(options.now);
   const weekStart = options.weekStart === 'sun' ? 'sun' : 'mon';
   const roots = resolveRoots(options.roots || null);
   const cachePath =
     options.cachePath === undefined ? path.join(__dirname, '.cache', 'usage-index.json') : options.cachePath;
+  const rates = resolveRates(options);
   const index = loadIndex(cachePath);
   const providers = {};
   const detail = {};
@@ -833,14 +1358,24 @@ function run(options = {}) {
   let dirty = index.status !== 'hit';
   for (const id of PROVIDERS) {
     try {
-      const r = runProvider(id, roots, index.doc.providers, nowMs, weekStart);
+      const r = runProvider(id, roots, index.doc.providers, nowMs, weekStart, rates);
       providers[id] = r.provider;
       detail[id] = r.detail;
       dirty = dirty || r.dirty;
     } catch (err) {
       const code = err && err.code ? err.code : 'error';
       errors.push({ provider: id, message: `${LABELS[id]} read failed (${code})` });
-      const failed = buildProvider(id, collect(id, {}), { unreadable: new Map(), noUsageFolders: 0, overlap: 0 }, { present: true, files: [] }, roots, nowMs, weekStart, true);
+      const failed = buildProvider(
+        id,
+        collect(id, {}),
+        { unreadable: new Map(), noUsageFolders: 0, overlap: 0 },
+        { present: true, files: [] },
+        roots,
+        nowMs,
+        weekStart,
+        true,
+        rates
+      );
       providers[id] = failed.provider;
       detail[id] = failed.detail;
     }
@@ -925,6 +1460,7 @@ function formatDiagnostics(result, weekStart) {
     }
     for (const ck of d.checks) out.push(`check ${ck.ok ? 'ok  ' : 'FAIL'} ${ck.text}`);
     for (const n of x.notes) out.push(`note: ${n}`);
+    for (const n of p.analytics.coverage.notes) out.push(`cost: ${n}`);
   }
   if (s.errors.length) {
     out.push('');
@@ -995,6 +1531,10 @@ module.exports = {
   parseArgs,
   WINDOWS,
   SCHEMA,
+  INDEX_VERSION,
+  ANALYTICS_VERSION,
+  RECENT_INTERVAL_MS,
+  UNKNOWN_MODEL,
   _internal: {
     windowBounds,
     windowOut,
@@ -1012,5 +1552,14 @@ module.exports = {
     readGrokUnit,
     limitsOut,
     unitKey,
+    splitCacheWrite,
+    sessionKeyOf,
+    claudeFileSession,
+    createPricer,
+    aggregate,
+    metricOut,
+    inferredPlan,
+    providerPlan,
+    calendarPlan,
   },
 };
