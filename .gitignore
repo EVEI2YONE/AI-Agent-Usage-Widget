@@ -1,0 +1,5 @@
+# Usage cache index (per machine, rebuilt by the engine)
+.cache/
+
+# Build output of app/build.cmd
+app/UsageWidget.exe
