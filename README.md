@@ -1,3 +1,14 @@
+# Usage Widget
+
+This repository holds separate implementations for different platforms. Each runs on its own.
+
+| Implementation | Location | Docs |
+|---|---|---|
+| Claude Code widget engine and Windows standalone app | repository root (`usage-engine.js`, `app/`) | below |
+| VS Code extension | `vscode/` | [vscode/README.md](vscode/README.md) |
+
+---
+
 # Usage Widget engine
 
 Token usage snapshot for Claude Code, Codex and Grok. The engine reads the transcript and session folders on this machine, totals tokens over rolling windows and two weekly views, and prints one JSON snapshot. A diagnostics report explains the data behind it.
