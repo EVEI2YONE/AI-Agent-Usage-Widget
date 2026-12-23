@@ -13,10 +13,3 @@ app/UsageWidget.exe
 .conversation-orchestrator/conversations/*/briefs/
 .conversation-orchestrator/conversations/*/logs/
 .conversation-orchestrator/conversations/*/returns/
-
-# VS Code extension
-.artifacts/
-node_modules/
-*.vsix
-out/
-dist/
