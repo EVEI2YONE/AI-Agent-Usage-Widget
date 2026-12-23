@@ -347,6 +347,47 @@ test('antigravity maps buckets and ignores missing or 1970 reset_time', async (t
   assert.equal(snap.windows[3].stale, true);
 });
 
+test('antigravity orders 5h bucket before weekly within each group while keeping group order', async (t) => {
+  const { homeDir, tmpDir } = makeTempFixture(t);
+  const futureReset = '2026-12-24T01:00:00Z';
+
+  const execFile = (_file, _args, _opts, cb) => {
+    const payload = {
+      command: {
+        data: {
+          plan: 'ultra',
+          groups: [
+            {
+              id: 'gemini',
+              label: 'Gemini',
+              buckets: [
+                { id: 'weekly', window: 'weekly', remaining_fraction: 0.8, reset_time: futureReset },
+                { id: '5h', window: '5h', remaining_fraction: 0.6, reset_time: futureReset },
+              ],
+            },
+            {
+              id: 'claude',
+              label: 'Claude',
+              buckets: [
+                { id: 'weekly', window: 'weekly', remaining_fraction: 0.9, reset_time: futureReset },
+                { id: '5h', window: '5h', remaining_fraction: 0.5, reset_time: futureReset },
+              ],
+            },
+          ],
+        },
+      },
+    };
+    cb(null, JSON.stringify(payload), '');
+  };
+
+  const snap = await getAntigravityLimits({ homeDir, tmpDir, now: FIXED_NOW_MS, execFile });
+
+  assert.deepEqual(
+    snap.windows.map((w) => w.id),
+    ['gemini-5h', 'gemini-weekly', 'claude-5h', 'claude-weekly']
+  );
+});
+
 test('grok handles ok response with partialFailure, stale reset, service error, and ENOENT', async (t) => {
   const { homeDir, tmpDir } = makeTempFixture(t);
   const futureReset = '2026-12-24T12:00:00Z';

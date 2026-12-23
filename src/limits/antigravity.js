@@ -15,6 +15,20 @@ const {
 const PROVIDER = 'antigravity';
 const LABEL = 'Antigravity';
 
+function bucketOrder(bucket) {
+  const key = [bucket.window, bucket.id, bucket.label]
+    .filter((v) => typeof v === 'string')
+    .join(' ')
+    .toLowerCase();
+  if (key.includes('5h') || key.includes('5-hour') || key.includes('5 hour')) {
+    return 0;
+  }
+  if (key.includes('week')) {
+    return 1;
+  }
+  return 2;
+}
+
 async function getLimits(options) {
   const opts = normalizeOptions(options);
   const exePath = path.join(opts.homeDir, '.gemini', 'bin', 'agy.exe');
@@ -81,10 +95,11 @@ async function getLimits(options) {
       (typeof group.name === 'string' && group.name) ||
       groupLabel;
 
-    for (const bucket of group.buckets) {
-      if (!bucket || typeof bucket !== 'object') {
-        continue;
-      }
+    const buckets = group.buckets
+      .filter((bucket) => bucket && typeof bucket === 'object')
+      .sort((a, b) => bucketOrder(a) - bucketOrder(b));
+
+    for (const bucket of buckets) {
       if (
         typeof bucket.remaining_fraction !== 'number' ||
         !Number.isFinite(bucket.remaining_fraction)
