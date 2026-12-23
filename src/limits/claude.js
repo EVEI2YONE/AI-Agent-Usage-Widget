@@ -16,6 +16,7 @@ const PROVIDER = 'claude';
 const LABEL = 'Claude Code';
 const EXT_PREFIX = 'anthropic.claude-code-';
 const USAGE_LINE_RE = /^Current\s+([^:\r\n]+):\s*(\d+(?:\.\d+)?)%\s+used\b(.*?)\bresets\s+(.+?)\s*$/i;
+const USAGE_LINE_NO_RESET_RE = /^Current\s+(session):\s*(\d+(?:\.\d+)?)%\s+used\b(.*)$/i;
 const VERSION_RE = /^anthropic\.claude-code-(\d+(?:\.\d+)*)/i;
 
 function parseVersionParts(dirName) {
@@ -146,7 +147,7 @@ function parseUsageOutput(resultText) {
 
   for (const line of lines) {
     const trimmed = line.trim();
-    const match = USAGE_LINE_RE.exec(trimmed);
+    const match = USAGE_LINE_RE.exec(trimmed) || USAGE_LINE_NO_RESET_RE.exec(trimmed);
     if (!match) {
       continue;
     }
@@ -157,7 +158,12 @@ function parseUsageOutput(resultText) {
 
     const baseSlug = slugifyId(rawName, 'window');
     const id = uniqueWindowId(baseSlug === 'week' ? 'weekly' : baseSlug, usedIds);
-    const label = rawName.charAt(0).toUpperCase() + rawName.slice(1);
+    let label = rawName.charAt(0).toUpperCase() + rawName.slice(1);
+    if (baseSlug === 'session') {
+      label = '5-hour (session)';
+    } else if (baseSlug === 'week-all-models') {
+      label = 'Weekly (all models)';
+    }
     const detail = cleanDetail(rawMiddle);
     const resetText = cleanResetText(rawReset, rawMiddle);
 

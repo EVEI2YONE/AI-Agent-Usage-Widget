@@ -102,7 +102,7 @@ test('claude selects newest binary, passes safe flags, parses only matching usag
 
   assert.deepEqual(snap.windows[0], {
     id: 'session',
-    label: 'Session',
+    label: '5-hour (session)',
     usedPercent: 42,
     resetText: '3pm (America/New_York)',
     resetAt: null,
@@ -111,7 +111,7 @@ test('claude selects newest binary, passes safe flags, parses only matching usag
   });
   assert.deepEqual(snap.windows[1], {
     id: 'week-all-models',
-    label: 'Week (all models)',
+    label: 'Weekly (all models)',
     usedPercent: 18,
     resetText: 'Dec 27 at 5pm',
     resetAt: null,
@@ -170,6 +170,47 @@ test('claude returns unavailable when binary is missing and error on bad JSON', 
   assert.equal(badJson.status, 'error');
   assert.deepEqual(badJson.windows, []);
   assert.ok(badJson.error);
+});
+
+test('claude emits session window with null resetText when resets is absent', async (t) => {
+  const { homeDir, tmpDir } = makeTempFixture(t);
+  const binPath = path.join(
+    homeDir,
+    '.vscode',
+    'extensions',
+    'anthropic.claude-code-1.0.0',
+    'resources',
+    'native-binary',
+    'claude.exe'
+  );
+  writeFile(binPath, 'bin', FIXED_NOW_MS);
+
+  const snap = await getClaudeLimits({
+    homeDir,
+    tmpDir,
+    now: FIXED_NOW_MS,
+    execFile: (_f, _a, _o, cb) =>
+      cb(
+        null,
+        JSON.stringify({
+          result: 'Current session: 0% used',
+        }),
+        ''
+      ),
+  });
+
+  assert.equal(snap.status, 'ok');
+  assert.deepEqual(snap.windows, [
+    {
+      id: 'session',
+      label: '5-hour (session)',
+      usedPercent: 0,
+      resetText: null,
+      resetAt: null,
+      stale: false,
+      detail: null,
+    },
+  ]);
 });
 
 test('codex streams newest rollout, marks passed reset stale at 0%, reports sourceAgeSec', async (t) => {
