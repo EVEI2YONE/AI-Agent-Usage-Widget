@@ -141,6 +141,11 @@ try {
     throw "Required file not found: $snapshotJs"
   }
 
+  $cliJs = Join-Path $repoRoot 'src\cli.js'
+  if (-not (Test-Path -LiteralPath $cliJs)) {
+    throw "Required file not found: $cliJs"
+  }
+
   Add-ZipDirectory -Archive $zip -DirPath (Join-Path $repoRoot 'src') -EntryPrefix 'extension/src'
   Add-ZipDirectory -Archive $zip -DirPath (Join-Path $repoRoot 'media') -EntryPrefix 'extension/media'
 } finally {

@@ -8,6 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const snapshot = require('../src/snapshot');
+const cli = require('../src/cli');
 
 function makeTempHome(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-usage-snapshot-'));
@@ -134,6 +135,7 @@ test('buildSnapshot emits only schema fields and normalizes missing halves', () 
   );
 
   assert.deepEqual(Object.keys(built).sort(), [
+    'agents',
     'limits',
     'limitsUpdatedAt',
     'refreshIntervalMinutes',
@@ -142,13 +144,18 @@ test('buildSnapshot emits only schema fields and normalizes missing halves', () 
     'tokensUpdatedAt',
     'updatedAt',
   ]);
-  assert.equal(built.schemaVersion, 1);
+  assert.equal(built.schemaVersion, 2);
   assert.equal(built.updatedAt, '2026-12-23T20:01:00.000Z');
   assert.equal(built.refreshIntervalMinutes, 10);
   assert.equal(built.limitsUpdatedAt, '2026-12-23T20:00:00.000Z');
   assert.equal(built.tokensUpdatedAt, null);
   assert.deepEqual(built.limits, sampleLimits());
   assert.equal(built.tokens, null);
+  assert.equal(built.agents.length, 5);
+  assert.deepEqual(
+    built.agents.map((a) => `${a.agent}:${a.pool}`),
+    ['claude:default', 'codex:default', 'agy:gemini', 'agy:claude-gpt', 'grok:default']
+  );
 
   const defaults = snapshot.buildSnapshot({}, { updatedAt: '2026-12-23T20:02:00.000Z' });
   assert.deepEqual(defaults.limits, []);
@@ -156,6 +163,8 @@ test('buildSnapshot emits only schema fields and normalizes missing halves', () 
   assert.equal(defaults.refreshIntervalMinutes, null);
   assert.equal(defaults.limitsUpdatedAt, null);
   assert.equal(defaults.tokensUpdatedAt, null);
+  assert.equal(defaults.agents.length, 5);
+  assert.ok(defaults.agents.every((a) => a.available === null && a.stale === true));
 });
 
 test('writeSnapshot writes atomically via temp file containing process.pid in same folder', async (t) => {
@@ -203,9 +212,10 @@ test('writeSnapshot writes atomically via temp file containing process.pid in sa
   assert.deepEqual(dirEntries, ['usage.json']);
 
   const parsed = JSON.parse(fs.readFileSync(target, 'utf8'));
-  assert.equal(parsed.schemaVersion, 1);
+  assert.equal(parsed.schemaVersion, 2);
   assert.equal(parsed.updatedAt, '2026-12-23T20:00:06.000Z');
   assert.equal(parsed.refreshIntervalMinutes, 5);
+  assert.equal(parsed.agents.length, 5);
   assert.equal(parsed.limits[0].windows[0].usedPercent, 65);
   assert.equal(parsed.tokens.windows.today.totals.totalTokens, 3456);
 });
@@ -622,4 +632,423 @@ test('extension refreshes both halves without panel open, preserves other half, 
     Module._load = origLoad;
     delete require.cache[extPath];
   }
+});
+
+test('buildAgents maps all 5 quota pools accurately including Claude per-model weekly lines', () => {
+  const now = '2026-12-23T20:00:00.000Z';
+  const future = '2026-12-24T01:00:00.000Z';
+  const weeklyFuture = '2026-12-28T01:00:00.000Z';
+
+  const limits = [
+    {
+      provider: 'claude',
+      status: 'ok',
+      fetchedAt: now,
+      windows: [
+        {
+          id: 'session',
+          label: 'Session',
+          usedPercent: 42,
+          resetText: '3pm (America/New_York)',
+          resetAt: null,
+          stale: false,
+        },
+        {
+          id: 'week-all-models',
+          label: 'Week (all models)',
+          usedPercent: 18,
+          resetText: 'Dec 27 at 5pm',
+          resetAt: null,
+          stale: false,
+        },
+        {
+          id: 'week-sonnet-only',
+          label: 'Week (Sonnet only)',
+          usedPercent: 100,
+          resetText: 'Jan 2 at 9am',
+          resetAt: null,
+          stale: false,
+        },
+      ],
+    },
+    {
+      provider: 'codex',
+      status: 'ok',
+      fetchedAt: now,
+      windows: [
+        {
+          id: 'primary',
+          label: 'Primary (5h)',
+          usedPercent: 25,
+          resetText: future,
+          resetAt: future,
+          stale: false,
+        },
+        {
+          id: 'secondary',
+          label: 'Secondary (Weekly)',
+          usedPercent: 60.5,
+          resetText: weeklyFuture,
+          resetAt: weeklyFuture,
+          stale: false,
+        },
+      ],
+    },
+    {
+      provider: 'antigravity',
+      status: 'ok',
+      fetchedAt: now,
+      windows: [
+        {
+          id: 'gemini-5h',
+          label: 'Gemini 5h',
+          usedPercent: 30,
+          resetText: future,
+          resetAt: future,
+          stale: false,
+        },
+        {
+          id: 'gemini-weekly',
+          label: 'Gemini weekly',
+          usedPercent: 20,
+          resetText: weeklyFuture,
+          resetAt: weeklyFuture,
+          stale: false,
+        },
+        {
+          id: 'claude-5h',
+          label: 'Claude/GPT 5h',
+          usedPercent: 100,
+          resetText: future,
+          resetAt: future,
+          stale: false,
+        },
+        {
+          id: 'claude-weekly',
+          label: 'Claude/GPT weekly',
+          usedPercent: 10,
+          resetText: weeklyFuture,
+          resetAt: weeklyFuture,
+          stale: false,
+        },
+      ],
+    },
+    {
+      provider: 'grok',
+      status: 'ok',
+      fetchedAt: now,
+      windows: [
+        {
+          id: 'primary',
+          label: 'Usage',
+          usedPercent: 58.25,
+          resetText: future,
+          resetAt: future,
+          stale: false,
+        },
+      ],
+    },
+  ];
+
+  const agents = snapshot.buildAgents(limits, { now });
+  assert.deepEqual(agents, [
+    {
+      agent: 'claude',
+      pool: 'default',
+      available: false,
+      fiveHourRemainingPercent: 58,
+      weeklyRemainingPercent: 82,
+      otherRemainingPercent: null,
+      tightestRemainingPercent: 0,
+      tightestWindow: 'week-sonnet-only',
+      resetsAt: null,
+      resetText: 'Jan 2 at 9am',
+      stale: false,
+      asOf: now,
+    },
+    {
+      agent: 'codex',
+      pool: 'default',
+      available: true,
+      fiveHourRemainingPercent: 75,
+      weeklyRemainingPercent: 39.5,
+      otherRemainingPercent: null,
+      tightestRemainingPercent: 39.5,
+      tightestWindow: 'secondary',
+      resetsAt: weeklyFuture,
+      resetText: weeklyFuture,
+      stale: false,
+      asOf: now,
+    },
+    {
+      agent: 'agy',
+      pool: 'gemini',
+      available: true,
+      fiveHourRemainingPercent: 70,
+      weeklyRemainingPercent: 80,
+      otherRemainingPercent: null,
+      tightestRemainingPercent: 70,
+      tightestWindow: 'gemini-5h',
+      resetsAt: future,
+      resetText: future,
+      stale: false,
+      asOf: now,
+    },
+    {
+      agent: 'agy',
+      pool: 'claude-gpt',
+      available: false,
+      fiveHourRemainingPercent: 0,
+      weeklyRemainingPercent: 90,
+      otherRemainingPercent: null,
+      tightestRemainingPercent: 0,
+      tightestWindow: 'claude-5h',
+      resetsAt: future,
+      resetText: future,
+      stale: false,
+      asOf: now,
+    },
+    {
+      agent: 'grok',
+      pool: 'default',
+      available: true,
+      fiveHourRemainingPercent: null,
+      weeklyRemainingPercent: null,
+      otherRemainingPercent: 41.75,
+      tightestRemainingPercent: 41.75,
+      tightestWindow: 'primary',
+      resetsAt: future,
+      resetText: future,
+      stale: false,
+      asOf: now,
+    },
+  ]);
+});
+
+test('buildAgents keeps stale=true and never shows confirmed headroom for failed providers or passed resets', () => {
+  const fetchedAt = '2026-12-23T18:00:00.000Z';
+  const passedReset = '2026-12-23T19:00:00.000Z';
+  const futureReset = '2026-12-24T19:00:00.000Z';
+  const now = '2026-12-23T20:00:00.000Z';
+
+  const limits = [
+    {
+      provider: 'claude',
+      status: 'error',
+      fetchedAt,
+      windows: [],
+      error: 'Claude Code CLI failed',
+    },
+    {
+      provider: 'codex',
+      status: 'ok',
+      fetchedAt,
+      windows: [
+        {
+          id: 'primary',
+          label: 'Primary (5h)',
+          usedPercent: 0,
+          resetText: passedReset,
+          resetAt: passedReset,
+          stale: true,
+        },
+        {
+          id: 'secondary',
+          label: 'Secondary (Weekly)',
+          usedPercent: 34.5,
+          resetText: futureReset,
+          resetAt: futureReset,
+          stale: false,
+        },
+      ],
+    },
+    {
+      provider: 'antigravity',
+      status: 'ok',
+      fetchedAt,
+      windows: [
+        {
+          id: 'gemini-5h',
+          label: 'Gemini 5h',
+          usedPercent: 10,
+          resetText: passedReset,
+          resetAt: passedReset,
+          stale: false, // Not marked stale at fetch time, but passed relative to `now`.
+        },
+      ],
+    },
+    {
+      provider: 'grok',
+      status: 'ok',
+      fetchedAt,
+      windows: [
+        {
+          id: 'primary',
+          label: 'Usage',
+          usedPercent: 0,
+          resetText: passedReset,
+          resetAt: passedReset,
+          stale: true,
+        },
+      ],
+    },
+  ];
+
+  const agents = snapshot.buildAgents(limits, { now });
+  const byKey = new Map(agents.map((a) => [`${a.agent}:${a.pool}`, a]));
+
+  assert.equal(byKey.get('claude:default').available, null);
+  assert.equal(byKey.get('claude:default').stale, true);
+  assert.equal(byKey.get('claude:default').tightestRemainingPercent, null);
+  assert.equal(byKey.get('claude:default').asOf, fetchedAt);
+
+  // One stale window + one fresh non-zero window -> stale=true, available=null, stale slot null.
+  assert.equal(byKey.get('codex:default').available, null);
+  assert.equal(byKey.get('codex:default').stale, true);
+  assert.equal(byKey.get('codex:default').fiveHourRemainingPercent, null);
+  assert.equal(byKey.get('codex:default').weeklyRemainingPercent, 65.5);
+  assert.equal(byKey.get('codex:default').tightestRemainingPercent, 65.5);
+  assert.equal(byKey.get('codex:default').tightestWindow, 'secondary');
+
+  // Passed reset even when raw win.stale=false must still be stale with null remaining.
+  assert.equal(byKey.get('agy:gemini').available, null);
+  assert.equal(byKey.get('agy:gemini').stale, true);
+  assert.equal(byKey.get('agy:gemini').fiveHourRemainingPercent, null);
+  assert.equal(byKey.get('agy:gemini').tightestRemainingPercent, null);
+
+  // Missing agy pool is unknown and stale.
+  assert.equal(byKey.get('agy:claude-gpt').available, null);
+  assert.equal(byKey.get('agy:claude-gpt').stale, true);
+  assert.equal(byKey.get('agy:claude-gpt').asOf, fetchedAt);
+
+  // Grok stale reset never looks like 100% confirmed headroom.
+  assert.equal(byKey.get('grok:default').available, null);
+  assert.equal(byKey.get('grok:default').stale, true);
+  assert.equal(byKey.get('grok:default').otherRemainingPercent, null);
+  assert.equal(byKey.get('grok:default').tightestRemainingPercent, null);
+  assert.equal(byKey.get('grok:default').resetsAt, passedReset);
+
+  // Fresh 0% remaining still forces available=false even when another window is stale.
+  const zeroWithStale = snapshot.buildAgents(
+    [
+      {
+        provider: 'codex',
+        status: 'ok',
+        fetchedAt,
+        windows: [
+          {
+            id: 'primary',
+            label: 'Primary (5h)',
+            usedPercent: 0,
+            resetText: passedReset,
+            resetAt: passedReset,
+            stale: true,
+          },
+          {
+            id: 'secondary',
+            label: 'Secondary (Weekly)',
+            usedPercent: 100,
+            resetText: futureReset,
+            resetAt: futureReset,
+            stale: false,
+          },
+        ],
+      },
+    ],
+    { now }
+  );
+  const codex = zeroWithStale.find((a) => a.agent === 'codex');
+  assert.equal(codex.available, false);
+  assert.equal(codex.stale, true);
+  assert.equal(codex.tightestRemainingPercent, 0);
+});
+
+test('cli writes usage.json, preserves tokens without --tokens, supports --full, and hides CLI errors', async (t) => {
+  const home = makeTempHome(t);
+  const target = snapshot.getSnapshotPath(home);
+  const prevTokens = sampleTokens(2222);
+  await snapshot.writeSnapshot(
+    {
+      refreshIntervalMinutes: 15,
+      limitsUpdatedAt: '2026-12-23T19:00:00.000Z',
+      tokensUpdatedAt: '2026-12-23T19:05:00.000Z',
+      limits: sampleLimits(20),
+      tokens: prevTokens,
+    },
+    { homeDir: home, updatedAt: '2026-12-23T19:05:00.000Z' }
+  );
+
+  let tokenCalls = 0;
+  let out = '';
+  let errOut = '';
+  const code = await cli.runCli([], {
+    homeDir: home,
+    now: '2026-12-23T20:00:00.000Z',
+    stdout: { write: (s) => { out += s; } },
+    stderr: { write: (s) => { errOut += s; } },
+    getAllLimits: async () => sampleLimits(35),
+    getTokenUsage: async () => {
+      tokenCalls += 1;
+      return sampleTokens(9999);
+    },
+  });
+
+  assert.equal(code, 0);
+  assert.equal(tokenCalls, 0);
+  assert.equal(errOut, '');
+
+  const summary = JSON.parse(out);
+  assert.deepEqual(Object.keys(summary).sort(), ['agents', 'updatedAt']);
+  assert.equal(summary.updatedAt, '2026-12-23T20:00:00.000Z');
+  assert.equal(summary.agents[0].tightestRemainingPercent, 65);
+
+  const saved = JSON.parse(fs.readFileSync(target, 'utf8'));
+  assert.equal(saved.schemaVersion, 2);
+  assert.equal(saved.refreshIntervalMinutes, 15);
+  assert.equal(saved.tokensUpdatedAt, '2026-12-23T19:05:00.000Z');
+  assert.deepEqual(saved.tokens, prevTokens);
+
+  out = '';
+  errOut = '';
+  const fullCode = await cli.runCli(['--tokens', '--full'], {
+    homeDir: home,
+    now: '2026-12-23T20:10:00.000Z',
+    stdout: { write: (s) => { out += s; } },
+    stderr: { write: (s) => { errOut += s; } },
+    getAllLimits: async () => sampleLimits(50),
+    getTokenUsage: async () => {
+      tokenCalls += 1;
+      return sampleTokens(8888);
+    },
+  });
+
+  assert.equal(fullCode, 0);
+  assert.equal(tokenCalls, 1);
+  assert.equal(errOut, '');
+  const full = JSON.parse(out);
+  assert.equal(full.schemaVersion, 2);
+  assert.equal(full.tokensUpdatedAt, '2026-12-23T20:10:00.000Z');
+  assert.equal(full.tokens.windows.today.totals.totalTokens, 8888);
+
+  out = '';
+  errOut = '';
+  const failCode = await cli.runCli(['--tokens'], {
+    homeDir: home,
+    now: '2026-12-23T20:20:00.000Z',
+    stdout: { write: (s) => { out += s; } },
+    stderr: { write: (s) => { errOut += s; } },
+    getAllLimits: async () => {
+      throw new Error('SECRET_CLI_OUTPUT user@example.com');
+    },
+    getTokenUsage: async () => {
+      throw new Error('SECRET_TOKEN_ERROR');
+    },
+  });
+
+  assert.equal(failCode, 1);
+  assert.ok(!out.includes('SECRET_CLI_OUTPUT'));
+  assert.ok(!errOut.includes('SECRET_CLI_OUTPUT'));
+  assert.ok(!errOut.includes('SECRET_TOKEN_ERROR'));
+  const failSummary = JSON.parse(out);
+  assert.ok(failSummary.agents.every((a) => a.available === null && a.stale === true));
 });

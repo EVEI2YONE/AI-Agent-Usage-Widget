@@ -26,25 +26,48 @@ Zero npm dependencies, plain CommonJS, no build step.
 
 ## For other agents
 
-When `agentUsageWidget.writeSnapshotFile` is enabled (default), the extension writes an atomic JSON snapshot to:
+Refresh on demand (even when VS Code is closed):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Users\azva_\Documents\repos\Agent Usage Widget\scripts\usage.ps1"
+```
+
+Optional flags: `--tokens` (also scan token logs; otherwise previous token data is kept) and `--full` (print the entire snapshot instead of just `{updatedAt, agents}`).
+
+When `agentUsageWidget.writeSnapshotFile` is enabled (default), the extension and CLI both write an atomic JSON snapshot to:
 
 `%USERPROFILE%\.agent-usage\usage.json` (`~/.agent-usage/usage.json`)
 
 Top-level fields (no emails, message text, or file paths):
 
-- `schemaVersion` — schema version (`1`).
+- `schemaVersion` — schema version (`2`).
 - `updatedAt` — ISO 8601 timestamp of the last write.
 - `refreshIntervalMinutes` — configured automatic refresh interval (minutes).
 - `limitsUpdatedAt` — ISO 8601 timestamp of the last plan limits refresh (or `null`).
 - `tokensUpdatedAt` — ISO 8601 timestamp of the last token log scan (or `null`).
+- `agents` — normalized array with one entry per quota pool (`claude`, `codex`, `agy` with `gemini` and `claude-gpt`, `grok`):
+  - `agent` — `"claude" | "codex" | "agy" | "grok"`.
+  - `pool` — `"default"`, or `"gemini"` / `"claude-gpt"` for `agy`.
+  - `available` — `true` (confirmed headroom), `false` (any fresh window has `0` remaining), or `null` (unknown: provider failed or stale).
+  - `fiveHourRemainingPercent` — remaining percent for the 5-hour/session window (or `null`).
+  - `weeklyRemainingPercent` — remaining percent for the overall weekly window (or `null`; excludes Claude per-model weekly lines).
+  - `otherRemainingPercent` — remaining percent for other windows such as Grok's single window (or `null`).
+  - `tightestRemainingPercent` — lowest remaining percent among fresh windows in the pool, including Claude per-model weekly lines (or `null`).
+  - `tightestWindow` — window id of the tightest fresh window (or `null`).
+  - `resetsAt` — ISO 8601 reset timestamp for the tightest window (or stale window), or `null`.
+  - `resetText` — raw reset text when available (or `null`).
+  - `stale` — `true` when the provider failed, has no data, or a window reset has passed.
+  - `asOf` — ISO 8601 timestamp when that provider's limits were fetched (or `null`).
 - `limits` — array of provider limit objects from `getAllLimits`.
 - `tokens` — token usage and estimated cost object from `getTokenUsage` (or `null` before the first scan).
 
-**Staleness:** The file is only updated while VS Code is running. Compare `updatedAt` against the current time; treat the snapshot as stale if it is older than roughly 2–3× `refreshIntervalMinutes` (and check `limitsUpdatedAt`, `tokensUpdatedAt`, and per-window `stale` flags).
+**Routing rule:** Skip entries where `available` is `false`; treat `available: null` or `stale: true` as unknown; prefer the highest `tightestRemainingPercent` among agents suitable for the task; avoid agents under `15%`.
+
+**Staleness:** Background updates only run while VS Code is running. Run `scripts\usage.ps1` to refresh on demand. Compare `updatedAt` against the current time; treat the snapshot as stale if it is older than roughly 2–3× `refreshIntervalMinutes` (and check `limitsUpdatedAt`, `tokensUpdatedAt`, `agents[].stale`, and per-window `stale` flags).
 
 One-line prompt to paste to another agent:
 
-> Read `~/.agent-usage/usage.json` and report my current plan usage limits, remaining headroom, and today's estimated token cost; warn me if `updatedAt` is older than 2× `refreshIntervalMinutes`.
+> Run `powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Users\azva_\Documents\repos\Agent Usage Widget\scripts\usage.ps1"` (or read `~/.agent-usage/usage.json`), report each agent pool's remaining headroom, and pick the suitable agent with the highest `tightestRemainingPercent` (skip `available=false`, treat `null` or `stale` as unknown, avoid under 15%).
 
 ## Privacy
 
