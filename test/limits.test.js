@@ -1,0 +1,638 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const { getLimits: getClaudeLimits } = require('../src/limits/claude');
+const { getLimits: getCodexLimits } = require('../src/limits/codex');
+const { getLimits: getAntigravityLimits } = require('../src/limits/antigravity');
+const { getLimits: getGrokLimits } = require('../src/limits/grok');
+const { getAllLimits } = require('../src/limits');
+
+const FIXED_NOW_ISO = '2026-12-23T15:00:00.000Z';
+const FIXED_NOW_MS = Date.parse(FIXED_NOW_ISO);
+
+function makeTempFixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-usage-limits-'));
+  const homeDir = path.join(root, 'home');
+  const tmpDir = path.join(root, 'tmp');
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.mkdirSync(tmpDir, { recursive: true });
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  return { root, homeDir, tmpDir };
+}
+
+function writeFile(filePath, content, mtimeMs) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, content, 'utf8');
+  if (typeof mtimeMs === 'number') {
+    const time = new Date(mtimeMs);
+    fs.utimesSync(filePath, time, time);
+  }
+}
+
+test('claude selects newest binary, passes safe flags, parses only matching usage lines', async (t) => {
+  const { homeDir, tmpDir } = makeTempFixture(t);
+  const olderBin = path.join(
+    homeDir,
+    '.vscode',
+    'extensions',
+    'anthropic.claude-code-2.2.0-win32-x64',
+    'resources',
+    'native-binary',
+    'claude.exe'
+  );
+  const newerBin = path.join(
+    homeDir,
+    '.vscode',
+    'extensions',
+    'anthropic.claude-code-2.10.1-win32-x64',
+    'resources',
+    'native-binary',
+    'claude.exe'
+  );
+  writeFile(olderBin, 'old', FIXED_NOW_MS);
+  writeFile(newerBin, 'new', FIXED_NOW_MS - 10000);
+
+  let seenCall = null;
+  const execFile = (file, args, opts, cb) => {
+    seenCall = { file, args, opts };
+    const payload = {
+      result: [
+        'Account: user@example.com',
+        'Last prompt: Current session: 99% used - resets never',
+        'Current session: 42% used - resets 3pm (America/New_York)',
+        'Current week (all models): 18% used · day 4 of 7 · resets Dec 27 at 5pm',
+        'Current week (Sonnet only): 105% used (resets Jan 2 at 9am)',
+        'Current week (Fable): 12.5% used (day 2 of 7, resets in 5d 4h)',
+        'Current incomplete: 55% used',
+        'Some unrelated secret message text',
+      ].join('\n'),
+    };
+    cb(null, JSON.stringify(payload), '');
+  };
+
+  const snap = await getClaudeLimits({ homeDir, tmpDir, now: FIXED_NOW_MS, execFile });
+
+  assert.equal(seenCall.file, newerBin);
+  assert.deepEqual(seenCall.args, [
+    '-p',
+    '/usage',
+    '--output-format',
+    'json',
+    '--no-session-persistence',
+  ]);
+  assert.equal(seenCall.opts.cwd, tmpDir);
+  assert.equal(seenCall.opts.windowsHide, true);
+  assert.ok(typeof seenCall.opts.timeout === 'number' && seenCall.opts.timeout > 0);
+
+  assert.equal(snap.provider, 'claude');
+  assert.equal(snap.label, 'Claude Code');
+  assert.equal(snap.status, 'ok');
+  assert.equal(snap.plan, null);
+  assert.equal(snap.fetchedAt, FIXED_NOW_ISO);
+  assert.equal(snap.sourceAgeSec, null);
+  assert.equal(snap.error, null);
+  assert.equal(snap.windows.length, 4);
+
+  assert.deepEqual(snap.windows[0], {
+    id: 'session',
+    label: 'Session',
+    usedPercent: 42,
+    resetText: '3pm (America/New_York)',
+    resetAt: null,
+    stale: false,
+    detail: null,
+  });
+  assert.deepEqual(snap.windows[1], {
+    id: 'week-all-models',
+    label: 'Week (all models)',
+    usedPercent: 18,
+    resetText: 'Dec 27 at 5pm',
+    resetAt: null,
+    stale: false,
+    detail: 'day 4 of 7',
+  });
+  assert.deepEqual(snap.windows[2], {
+    id: 'week-sonnet-only',
+    label: 'Week (Sonnet only)',
+    usedPercent: 100,
+    resetText: 'Jan 2 at 9am',
+    resetAt: null,
+    stale: false,
+    detail: null,
+  });
+  assert.deepEqual(snap.windows[3], {
+    id: 'week-fable',
+    label: 'Week (Fable)',
+    usedPercent: 12.5,
+    resetText: 'in 5d 4h',
+    resetAt: null,
+    stale: false,
+    detail: 'day 2 of 7',
+  });
+
+  const serialized = JSON.stringify(snap);
+  assert.ok(!serialized.includes('user@example.com'));
+  assert.ok(!serialized.includes('secret message text'));
+});
+
+test('claude returns unavailable when binary is missing and error on bad JSON', async (t) => {
+  const { homeDir, tmpDir } = makeTempFixture(t);
+
+  const missing = await getClaudeLimits({ homeDir, tmpDir, now: FIXED_NOW_MS });
+  assert.equal(missing.status, 'unavailable');
+  assert.deepEqual(missing.windows, []);
+  assert.ok(missing.error);
+
+  const binPath = path.join(
+    homeDir,
+    '.vscode',
+    'extensions',
+    'anthropic.claude-code-1.0.0',
+    'resources',
+    'native-binary',
+    'claude.exe'
+  );
+  writeFile(binPath, 'bin', FIXED_NOW_MS);
+
+  const badJson = await getClaudeLimits({
+    homeDir,
+    tmpDir,
+    now: FIXED_NOW_MS,
+    execFile: (_f, _a, _o, cb) => cb(null, 'not-json', ''),
+  });
+  assert.equal(badJson.status, 'error');
+  assert.deepEqual(badJson.windows, []);
+  assert.ok(badJson.error);
+});
+
+test('codex streams newest rollout, marks passed reset stale at 0%, reports sourceAgeSec', async (t) => {
+  const { homeDir, tmpDir } = makeTempFixture(t);
+
+  const pastResetSec = Math.floor((FIXED_NOW_MS - 3600 * 1000) / 1000);
+  const futureResetSec = Math.floor((FIXED_NOW_MS + 7200 * 1000) / 1000);
+
+  const oldRollout = path.join(homeDir, '.codex', 'sessions', '2026', '12', 'rollout-old.jsonl');
+  const newRollout = path.join(homeDir, '.codex', 'sessions', '2026', '12', '23', 'rollout-new.jsonl');
+
+  writeFile(
+    oldRollout,
+    JSON.stringify({
+      payload: {
+        rate_limits: {
+          plan_type: 'free',
+          primary: { used_percent: 99, window_minutes: 300, resets_at: futureResetSec },
+        },
+      },
+    }) + '\n',
+    FIXED_NOW_MS - 600 * 1000
+  );
+
+  writeFile(
+    newRollout,
+    [
+      JSON.stringify({
+        payload: {
+          message: 'SUPER_SECRET_USER_PROMPT',
+          rate_limits: {
+            plan_type: 'plus',
+            primary: { used_percent: 10, window_minutes: 300, resets_at: pastResetSec },
+          },
+        },
+      }),
+      '{not valid json',
+      JSON.stringify({
+        payload: {
+          message: 'ANOTHER_SECRET_PROMPT',
+          rate_limits: {
+            plan_type: 'pro',
+            primary: { used_percent: 65, window_minutes: 300, resets_at: pastResetSec },
+            secondary: { used_percent: 34.5, window_minutes: 10080, resets_at: futureResetSec },
+          },
+        },
+      }),
+      JSON.stringify({ payload: { rate_limits: null, text: 'ignore me' } }),
+    ].join('\n') + '\n',
+    FIXED_NOW_MS - 125 * 1000
+  );
+
+  const snap = await getCodexLimits({ homeDir, tmpDir, now: FIXED_NOW_MS });
+
+  assert.equal(snap.provider, 'codex');
+  assert.equal(snap.label, 'OpenAI Codex');
+  assert.equal(snap.status, 'ok');
+  assert.equal(snap.plan, 'pro');
+  assert.equal(snap.fetchedAt, FIXED_NOW_ISO);
+  assert.equal(snap.sourceAgeSec, 125);
+  assert.equal(snap.error, null);
+  assert.equal(snap.windows.length, 2);
+
+  assert.deepEqual(snap.windows[0], {
+    id: 'primary',
+    label: 'Primary (5h)',
+    usedPercent: 0,
+    resetText: new Date(pastResetSec * 1000).toISOString(),
+    resetAt: new Date(pastResetSec * 1000).toISOString(),
+    stale: true,
+    detail: null,
+  });
+  assert.deepEqual(snap.windows[1], {
+    id: 'secondary',
+    label: 'Secondary (Weekly)',
+    usedPercent: 34.5,
+    resetText: new Date(futureResetSec * 1000).toISOString(),
+    resetAt: new Date(futureResetSec * 1000).toISOString(),
+    stale: false,
+    detail: null,
+  });
+
+  const serialized = JSON.stringify(snap);
+  assert.ok(!serialized.includes('SUPER_SECRET_USER_PROMPT'));
+  assert.ok(!serialized.includes('ANOTHER_SECRET_PROMPT'));
+});
+
+test('codex returns unavailable when no rollout files exist', async (t) => {
+  const { homeDir, tmpDir } = makeTempFixture(t);
+  const snap = await getCodexLimits({ homeDir, tmpDir, now: FIXED_NOW_MS });
+  assert.equal(snap.status, 'unavailable');
+  assert.equal(snap.sourceAgeSec, null);
+  assert.deepEqual(snap.windows, []);
+});
+
+test('antigravity maps buckets and ignores missing or 1970 reset_time', async (t) => {
+  const { homeDir, tmpDir } = makeTempFixture(t);
+  const futureReset = '2026-12-24T01:00:00Z';
+  const pastReset = '2026-12-22T01:00:00Z';
+
+  let seenCall = null;
+  const execFile = (file, args, opts, cb) => {
+    seenCall = { file, args, opts };
+    const payload = {
+      command: {
+        data: {
+          plan: 'ultra',
+          groups: [
+            {
+              id: 'gemini',
+              label: 'Gemini',
+              buckets: [
+                {
+                  id: '5h',
+                  window: '5h',
+                  remaining_fraction: 0.7,
+                  reset_time: futureReset,
+                },
+                {
+                  id: 'unused-epoch',
+                  window: 'weekly',
+                  remaining_fraction: 1,
+                  reset_time: '1970-01-01T00:00:00Z',
+                },
+                {
+                  id: 'unused-missing',
+                  window: 'daily',
+                  remaining_fraction: 0.25,
+                },
+                {
+                  id: 'expired',
+                  window: 'burst',
+                  remaining_fraction: 0.1,
+                  reset_time: pastReset,
+                },
+              ],
+            },
+          ],
+        },
+      },
+    };
+    cb(null, JSON.stringify(payload), '');
+  };
+
+  const snap = await getAntigravityLimits({ homeDir, tmpDir, now: FIXED_NOW_MS, execFile });
+
+  assert.equal(seenCall.file, path.join(homeDir, '.gemini', 'bin', 'agy.exe'));
+  assert.deepEqual(seenCall.args, ['usage', '--json']);
+  assert.equal(seenCall.opts.windowsHide, true);
+  assert.ok(seenCall.opts.timeout > 0);
+
+  assert.equal(snap.provider, 'antigravity');
+  assert.equal(snap.label, 'Antigravity');
+  assert.equal(snap.status, 'ok');
+  assert.equal(snap.plan, 'ultra');
+  assert.equal(snap.sourceAgeSec, null);
+  assert.equal(snap.windows.length, 4);
+
+  assert.equal(snap.windows[0].usedPercent, 30);
+  assert.equal(snap.windows[0].resetAt, new Date(futureReset).toISOString());
+  assert.equal(snap.windows[0].stale, false);
+
+  assert.equal(snap.windows[1].usedPercent, 0);
+  assert.equal(snap.windows[1].resetAt, null);
+  assert.equal(snap.windows[1].resetText, null);
+  assert.equal(snap.windows[1].stale, false);
+
+  assert.equal(snap.windows[2].usedPercent, 75);
+  assert.equal(snap.windows[2].resetAt, null);
+  assert.equal(snap.windows[2].resetText, null);
+  assert.equal(snap.windows[2].stale, false);
+
+  assert.equal(snap.windows[3].usedPercent, 0);
+  assert.equal(snap.windows[3].resetAt, new Date(pastReset).toISOString());
+  assert.equal(snap.windows[3].stale, true);
+});
+
+test('grok handles ok response with partialFailure, stale reset, service error, and ENOENT', async (t) => {
+  const { homeDir, tmpDir } = makeTempFixture(t);
+  const futureReset = '2026-12-24T12:00:00Z';
+
+  let seenCall = null;
+  const okSnap = await getGrokLimits({
+    homeDir,
+    tmpDir,
+    now: FIXED_NOW_MS,
+    execFile: (file, args, opts, cb) => {
+      seenCall = { file, args, opts };
+      cb(
+        null,
+        JSON.stringify({
+          status: 'ok',
+          plan: 'SuperGrok',
+          usedPercent: 58.25,
+          resetsAt: futureReset,
+          partialFailure: 'Heavy quota unavailable',
+        }),
+        ''
+      );
+    },
+  });
+
+  assert.equal(seenCall.file, path.join(homeDir, '.grok', 'bin', 'grok.exe'));
+  assert.deepEqual(seenCall.args, ['usage', '--json']);
+  assert.equal(seenCall.opts.windowsHide, true);
+  assert.ok(seenCall.opts.timeout > 0);
+  assert.equal(okSnap.status, 'ok');
+  assert.equal(okSnap.plan, 'SuperGrok');
+  assert.equal(okSnap.windows[0].usedPercent, 58.25);
+  assert.equal(okSnap.windows[0].resetAt, new Date(futureReset).toISOString());
+  assert.equal(okSnap.windows[0].stale, false);
+  assert.equal(okSnap.windows[0].detail, 'Partial failure reported');
+  assert.ok(!okSnap.windows[0].detail.includes('Heavy quota unavailable'));
+
+  const staleSnap = await getGrokLimits({
+    homeDir,
+    tmpDir,
+    now: FIXED_NOW_MS,
+    execFile: (_f, _a, _o, cb) =>
+      cb(
+        null,
+        JSON.stringify({
+          status: 'ok',
+          plan: 'SuperGrok',
+          usedPercent: 80,
+          resetsAt: '2026-12-20T00:00:00Z',
+        }),
+        ''
+      ),
+  });
+  assert.equal(staleSnap.status, 'ok');
+  assert.equal(staleSnap.windows[0].usedPercent, 0);
+  assert.equal(staleSnap.windows[0].stale, true);
+
+  const nonOkSnap = await getGrokLimits({
+    homeDir,
+    tmpDir,
+    now: FIXED_NOW_MS,
+    execFile: (_f, _a, _o, cb) =>
+      cb(
+        null,
+        JSON.stringify({
+          status: 'degraded',
+          plan: 'SuperGrok',
+          partialFailure: 'Background service down',
+        }),
+        ''
+      ),
+  });
+  assert.equal(nonOkSnap.status, 'error');
+  assert.equal(nonOkSnap.error, 'Grok usage unavailable (partial failure)');
+  assert.ok(!nonOkSnap.error.includes('Background service down'));
+
+  const failSnap = await getGrokLimits({
+    homeDir,
+    tmpDir,
+    now: FIXED_NOW_MS,
+    execFile: (_f, _a, _o, cb) => cb(new Error('Service unreachable'), '', ''),
+  });
+  assert.equal(failSnap.status, 'error');
+  assert.equal(failSnap.error, 'Grok CLI failed');
+  assert.ok(!failSnap.error.includes('Service unreachable'));
+
+  const missingSnap = await getGrokLimits({
+    homeDir,
+    tmpDir,
+    now: FIXED_NOW_MS,
+    execFile: (_f, _a, _o, cb) => {
+      const err = new Error('spawn ENOENT');
+      err.code = 'ENOENT';
+      cb(err, '', '');
+    },
+  });
+  assert.equal(missingSnap.status, 'error');
+  assert.equal(missingSnap.error, 'Grok CLI not found');
+});
+
+test('getAllLimits returns all 4 providers in order and isolates failures', async (t) => {
+  const { homeDir, tmpDir } = makeTempFixture(t);
+
+  const claudeBin = path.join(
+    homeDir,
+    '.vscode',
+    'extensions',
+    'anthropic.claude-code-1.0.0',
+    'resources',
+    'native-binary',
+    'claude.exe'
+  );
+  writeFile(claudeBin, 'bin', FIXED_NOW_MS);
+
+  const rolloutPath = path.join(homeDir, '.codex', 'sessions', 'rollout-1.jsonl');
+  const futureSec = Math.floor((FIXED_NOW_MS + 3600 * 1000) / 1000);
+  writeFile(
+    rolloutPath,
+    JSON.stringify({
+      payload: {
+        rate_limits: {
+          plan_type: 'plus',
+          primary: { used_percent: 20, window_minutes: 300, resets_at: futureSec },
+        },
+      },
+    }) + '\n',
+    FIXED_NOW_MS - 10 * 1000
+  );
+
+  const execFile = (file, _args, _opts, cb) => {
+    if (file.endsWith('claude.exe')) {
+      throw new Error('Unexpected sync throw');
+    }
+    if (file.endsWith('agy.exe')) {
+      const err = new Error('not installed');
+      err.code = 'ENOENT';
+      cb(err, '', '');
+      return;
+    }
+    cb(null, JSON.stringify({ status: 'ok', plan: 'SuperGrok', usedPercent: 12 }), '');
+  };
+
+  const results = await getAllLimits({ homeDir, tmpDir, now: FIXED_NOW_MS, execFile });
+
+  assert.deepEqual(
+    results.map((r) => r.provider),
+    ['claude', 'codex', 'antigravity', 'grok']
+  );
+  assert.equal(results[0].status, 'error');
+  assert.equal(results[0].error, 'Claude Code CLI failed');
+  assert.ok(!results[0].error.includes('Unexpected sync throw'));
+  assert.equal(results[1].status, 'ok');
+  assert.equal(results[1].windows[0].usedPercent, 20);
+  assert.equal(results[2].status, 'unavailable');
+  assert.equal(results[3].status, 'ok');
+  assert.equal(results[3].windows[0].usedPercent, 12);
+});
+
+test('provider errors never leak stderr, err.message, emails, or Grok free-form text', async (t) => {
+  const { homeDir, tmpDir } = makeTempFixture(t);
+  const claudeBin = path.join(
+    homeDir,
+    '.vscode',
+    'extensions',
+    'anthropic.claude-code-1.0.0',
+    'resources',
+    'native-binary',
+    'claude.exe'
+  );
+  writeFile(claudeBin, 'bin', FIXED_NOW_MS);
+
+  const claudeSnap = await getClaudeLimits({
+    homeDir,
+    tmpDir,
+    now: FIXED_NOW_MS,
+    execFile: (_f, _a, _o, cb) => cb(new Error('Command failed: stderr secret@example.com'), '', 'secret@example.com'),
+  });
+  assert.equal(claudeSnap.status, 'error');
+  assert.equal(claudeSnap.error, 'Claude Code CLI failed');
+  assert.ok(!JSON.stringify(claudeSnap).includes('secret@example.com'));
+
+  const agySnap = await getAntigravityLimits({
+    homeDir,
+    tmpDir,
+    now: FIXED_NOW_MS,
+    execFile: (_f, _a, _o, cb) => {
+      const err = new Error('timeout for user@example.com');
+      err.code = 'ETIMEDOUT';
+      cb(err, '', 'user@example.com');
+    },
+  });
+  assert.equal(agySnap.status, 'error');
+  assert.equal(agySnap.error, 'Command timed out');
+  assert.ok(!JSON.stringify(agySnap).includes('user@example.com'));
+
+  const grokSnap = await getGrokLimits({
+    homeDir,
+    tmpDir,
+    now: FIXED_NOW_MS,
+    execFile: (_f, _a, _o, cb) =>
+      cb(
+        null,
+        JSON.stringify({
+          status: 'error',
+          error: 'token invalid for bob@example.com',
+          message: 'internal detail',
+          partialFailure: { message: 'alice@example.com failed' },
+        }),
+        ''
+      ),
+  });
+  assert.equal(grokSnap.status, 'error');
+  assert.equal(grokSnap.error, 'Grok usage unavailable (partial failure)');
+  const grokSerialized = JSON.stringify(grokSnap);
+  assert.ok(!grokSerialized.includes('bob@example.com'));
+  assert.ok(!grokSerialized.includes('alice@example.com'));
+  assert.ok(!grokSerialized.includes('internal detail'));
+});
+
+test('codex requires finite numeric used_percent and skips symlinked/junctioned rollout dirs', async (t) => {
+  const { root, homeDir, tmpDir } = makeTempFixture(t);
+  const futureSec = Math.floor((FIXED_NOW_MS + 3600 * 1000) / 1000);
+
+  const badRollout = path.join(homeDir, '.codex', 'sessions', 'rollout-null.jsonl');
+  writeFile(
+    badRollout,
+    JSON.stringify({
+      payload: {
+        rate_limits: {
+          plan_type: 'plus',
+          primary: { used_percent: null, window_minutes: 300, resets_at: futureSec },
+          secondary: { used_percent: '25', window_minutes: 10080, resets_at: futureSec },
+        },
+      },
+    }) + '\n',
+    FIXED_NOW_MS - 1000
+  );
+
+  const invalidOnly = await getCodexLimits({ homeDir, tmpDir, now: FIXED_NOW_MS });
+  assert.equal(invalidOnly.status, 'error');
+  assert.deepEqual(invalidOnly.windows, []);
+
+  const partialRollout = path.join(homeDir, '.codex', 'sessions', 'rollout-partial.jsonl');
+  writeFile(
+    partialRollout,
+    JSON.stringify({
+      payload: {
+        rate_limits: {
+          plan_type: 'plus',
+          primary: { used_percent: null, window_minutes: 300, resets_at: futureSec },
+          secondary: { used_percent: 25, window_minutes: 10080, resets_at: futureSec },
+        },
+      },
+    }) + '\n',
+    FIXED_NOW_MS
+  );
+
+  const partialSnap = await getCodexLimits({ homeDir, tmpDir, now: FIXED_NOW_MS });
+  assert.equal(partialSnap.status, 'ok');
+  assert.equal(partialSnap.windows.length, 1);
+  assert.equal(partialSnap.windows[0].id, 'secondary');
+  assert.equal(partialSnap.windows[0].usedPercent, 25);
+
+  const isolatedHome = path.join(root, 'home-symlink');
+  const sessionsDir = path.join(isolatedHome, '.codex', 'sessions');
+  const secretDir = path.join(root, 'secret-codex');
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  writeFile(
+    path.join(secretDir, 'rollout-secret.jsonl'),
+    JSON.stringify({
+      payload: {
+        rate_limits: {
+          plan_type: 'pro',
+          primary: { used_percent: 99, window_minutes: 300, resets_at: futureSec },
+        },
+      },
+    }) + '\n',
+    FIXED_NOW_MS
+  );
+  fs.symlinkSync(
+    secretDir,
+    path.join(sessionsDir, 'linked'),
+    process.platform === 'win32' ? 'junction' : 'dir'
+  );
+
+  const linkedSnap = await getCodexLimits({ homeDir: isolatedHome, tmpDir, now: FIXED_NOW_MS });
+  assert.equal(linkedSnap.status, 'unavailable');
+  assert.deepEqual(linkedSnap.windows, []);
+});
