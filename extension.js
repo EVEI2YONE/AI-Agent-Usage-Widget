@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const vscode = require('vscode');
 const { getAllLimits } = require('./src/limits');
 const { getTokenUsage } = require('./src/tokens');
+const { getSnapshotPath, writeSnapshot } = require('./src/snapshot');
 const {
   buildWebviewHtml,
   renderLimitsSection,
@@ -18,19 +19,30 @@ const VIEW_CONTAINER_ID = 'agentUsageWidget';
 const VIEW_ID = 'agentUsageWidget.view';
 const CMD_REFRESH = 'agentUsageWidget.refresh';
 const CMD_FOCUS = 'agentUsageWidget.focus';
+const CMD_OPEN_SNAPSHOT = 'agentUsageWidget.openSnapshot';
 const CONFIG_SECTION = 'agentUsageWidget';
 const CONFIG_INTERVAL_KEY = 'refreshIntervalMinutes';
+const CONFIG_SNAPSHOT_ENABLED_KEY = 'writeSnapshotFile';
 const DEFAULT_INTERVAL_MINUTES = 5;
+const DEFAULT_SNAPSHOT_ENABLED = true;
 const MIN_INTERVAL_MINUTES = 1;
 const MAX_INTERVAL_MINUTES = 1440;
 
-function getRefreshIntervalMs() {
+function getRefreshIntervalMinutes() {
   const cfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
   const raw = Number(cfg.get(CONFIG_INTERVAL_KEY, DEFAULT_INTERVAL_MINUTES));
-  const minutes = Number.isFinite(raw)
+  return Number.isFinite(raw)
     ? Math.min(MAX_INTERVAL_MINUTES, Math.max(MIN_INTERVAL_MINUTES, raw))
     : DEFAULT_INTERVAL_MINUTES;
-  return minutes * 60 * 1000;
+}
+
+function getRefreshIntervalMs() {
+  return getRefreshIntervalMinutes() * 60 * 1000;
+}
+
+function isSnapshotEnabled() {
+  const cfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
+  return cfg.get(CONFIG_SNAPSHOT_ENABLED_KEY, DEFAULT_SNAPSHOT_ENABLED) !== false;
 }
 
 function createNonce() {
@@ -42,6 +54,7 @@ function activate(context) {
   let lastLimits = null;
   let lastTokens = null;
   let limitsUpdatedAt = null;
+  let tokensUpdatedAt = null;
   let limitsInFlight = false;
   let tokensInFlight = false;
   let tokensOpen = false;
@@ -98,12 +111,26 @@ function activate(context) {
     });
   }
 
+  function persistSnapshot() {
+    if (disposed || !isSnapshotEnabled()) {
+      return;
+    }
+    void writeSnapshot({
+      refreshIntervalMinutes: getRefreshIntervalMinutes(),
+      limitsUpdatedAt,
+      tokensUpdatedAt,
+      limits: lastLimits || [],
+      tokens: lastTokens,
+    });
+  }
+
   async function refreshLimits() {
     if (disposed || limitsInFlight) {
       return;
     }
     limitsInFlight = true;
     postStatusOnly();
+    let updated = false;
     try {
       const limits = await getAllLimits();
       if (disposed) {
@@ -111,6 +138,7 @@ function activate(context) {
       }
       lastLimits = limits;
       limitsUpdatedAt = new Date().toISOString();
+      updated = true;
     } catch {
       // Keep lastLimits if an unexpected top-level error occurs.
     } finally {
@@ -118,6 +146,9 @@ function activate(context) {
       if (!disposed) {
         updateStatusBar();
         postLimitsUpdate();
+        if (updated) {
+          persistSnapshot();
+        }
       }
     }
   }
@@ -128,18 +159,24 @@ function activate(context) {
     }
     tokensInFlight = true;
     postStatusOnly();
+    let updated = false;
     try {
       const tokens = await getTokenUsage();
       if (disposed) {
         return;
       }
       lastTokens = tokens;
+      tokensUpdatedAt = new Date().toISOString();
+      updated = true;
     } catch {
       // Keep lastTokens if an unexpected top-level error occurs.
     } finally {
       tokensInFlight = false;
       if (!disposed) {
         postTokensUpdate();
+        if (updated) {
+          persistSnapshot();
+        }
       }
     }
   }
@@ -233,6 +270,19 @@ function activate(context) {
     }
   });
 
+  const openSnapshotCmd = vscode.commands.registerCommand(CMD_OPEN_SNAPSHOT, async () => {
+    const filePath = getSnapshotPath();
+    try {
+      const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(filePath));
+      await vscode.window.showTextDocument(doc);
+    } catch {
+      const msg = isSnapshotEnabled()
+        ? 'Usage snapshot file not found yet. Wait for the first refresh or run "Refresh Agent Usage".'
+        : 'Usage snapshot file not found. Enable "agentUsageWidget.writeSnapshotFile" to generate it.';
+      void vscode.window.showInformationMessage(msg);
+    }
+  });
+
   const configSub = vscode.workspace.onDidChangeConfiguration((event) => {
     if (event.affectsConfiguration(`${CONFIG_SECTION}.${CONFIG_INTERVAL_KEY}`)) {
       restartTimer();
@@ -244,6 +294,7 @@ function activate(context) {
     viewReg,
     refreshCmd,
     focusCmd,
+    openSnapshotCmd,
     configSub,
     {
       dispose() {
@@ -265,4 +316,10 @@ function deactivate() {
   // All resources are cleaned up via context.subscriptions.
 }
 
-module.exports = { activate, deactivate, getRefreshIntervalMs };
+module.exports = {
+  activate,
+  deactivate,
+  getRefreshIntervalMs,
+  getRefreshIntervalMinutes,
+  isSnapshotEnabled,
+};

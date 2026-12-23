@@ -136,6 +136,11 @@ try {
     Add-ZipFileEntry -Archive $zip -SourcePath $srcPath -EntryName "extension/$relFile"
   }
 
+  $snapshotJs = Join-Path $repoRoot 'src\snapshot.js'
+  if (-not (Test-Path -LiteralPath $snapshotJs)) {
+    throw "Required file not found: $snapshotJs"
+  }
+
   Add-ZipDirectory -Archive $zip -DirPath (Join-Path $repoRoot 'src') -EntryPrefix 'extension/src'
   Add-ZipDirectory -Archive $zip -DirPath (Join-Path $repoRoot 'media') -EntryPrefix 'extension/media'
 } finally {

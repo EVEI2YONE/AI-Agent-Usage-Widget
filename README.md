@@ -20,7 +20,31 @@ Zero npm dependencies, plain CommonJS, no build step.
 
 - `Agent Usage: Refresh Agent Usage` (`agentUsageWidget.refresh`) — refreshes limits and token usage immediately.
 - `Agent Usage: Focus Agent Usage` (`agentUsageWidget.focus`) — opens the Activity Bar container and focuses the view.
+- `Agent Usage: Open usage snapshot file` (`agentUsageWidget.openSnapshot`) — opens `~/.agent-usage/usage.json` in the editor.
 - `agentUsageWidget.refreshIntervalMinutes` — automatic refresh interval in minutes (default: `5`, minimum: `1`).
+- `agentUsageWidget.writeSnapshotFile` — write the usage snapshot file for other AI agents (default: `true`).
+
+## For other agents
+
+When `agentUsageWidget.writeSnapshotFile` is enabled (default), the extension writes an atomic JSON snapshot to:
+
+`%USERPROFILE%\.agent-usage\usage.json` (`~/.agent-usage/usage.json`)
+
+Top-level fields (no emails, message text, or file paths):
+
+- `schemaVersion` — schema version (`1`).
+- `updatedAt` — ISO 8601 timestamp of the last write.
+- `refreshIntervalMinutes` — configured automatic refresh interval (minutes).
+- `limitsUpdatedAt` — ISO 8601 timestamp of the last plan limits refresh (or `null`).
+- `tokensUpdatedAt` — ISO 8601 timestamp of the last token log scan (or `null`).
+- `limits` — array of provider limit objects from `getAllLimits`.
+- `tokens` — token usage and estimated cost object from `getTokenUsage` (or `null` before the first scan).
+
+**Staleness:** The file is only updated while VS Code is running. Compare `updatedAt` against the current time; treat the snapshot as stale if it is older than roughly 2–3× `refreshIntervalMinutes` (and check `limitsUpdatedAt`, `tokensUpdatedAt`, and per-window `stale` flags).
+
+One-line prompt to paste to another agent:
+
+> Read `~/.agent-usage/usage.json` and report my current plan usage limits, remaining headroom, and today's estimated token cost; warn me if `updatedAt` is older than 2× `refreshIntervalMinutes`.
 
 ## Privacy
 
@@ -40,5 +64,5 @@ This packages a `.vsix` containing only runtime files (`package.json`, `extensio
 ## Test
 
 ```powershell
-node --test test/limits.test.js test/tokens.test.js test/webview.test.js
+node --test test/limits.test.js test/tokens.test.js test/webview.test.js test/snapshot.test.js
 ```
