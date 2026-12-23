@@ -708,3 +708,165 @@ test('unreadable eligible logs return error and partial failures mark incomplete
     fs.rmSync(homeDir, { recursive: true, force: true });
   }
 });
+
+test('grok uses per-model rows only when they carry input or output counts', async () => {
+  const homeDir = createTempHome();
+  try {
+    const now = new Date(2026, 4, 10, 15, 0, 0).getTime();
+    const todayTs = new Date(2026, 4, 10, 12, 0, 0).toISOString();
+
+    const updatesFile = path.join(homeDir, '.grok', 'sessions', 'ws', 'sess-in-out', 'updates.jsonl');
+    writeJsonl(
+      updatesFile,
+      [
+        {
+          type: 'turn_completed',
+          timestamp: todayTs,
+          inputTokens: 400,
+          outputTokens: 120,
+          modelUsage: { 'grok-reasoner': { reasoningTokens: 80 } },
+        },
+        {
+          type: 'turn_completed',
+          timestamp: todayTs,
+          inputTokens: 250,
+          outputTokens: 60,
+          modelUsage: [{ model: 'grok-cache', cachedReadTokens: 50, cacheWriteTokens: 10 }],
+        },
+        {
+          type: 'turn_completed',
+          timestamp: todayTs,
+          inputTokens: 999,
+          outputTokens: 999,
+          modelUsage: [
+            { model: 'grok-usable', inputTokens: 100, outputTokens: 20 },
+            { model: 'grok-only-reasoning', reasoningTokens: 30 },
+          ],
+        },
+      ],
+      now - 1000
+    );
+
+    const report = await getTokenUsage({ homeDir, now });
+    const grok = report.windows.today.providers.find((p) => p.provider === 'grok');
+    assert.equal(grok.status, 'ok');
+    assert.equal(grok.totals.inputTokens, 750);
+    assert.equal(grok.totals.outputTokens, 200);
+    assert.equal(grok.byModel.length, 3);
+    assert.equal(grok.byModel.find((m) => m.model === 'grok-reasoner').inputTokens, 400);
+    assert.equal(grok.byModel.find((m) => m.model === 'grok-cache').outputTokens, 60);
+    assert.equal(grok.byModel.find((m) => m.model === 'grok-usable').inputTokens, 100);
+    assert.equal(grok.byModel.find((m) => m.model === 'grok-only-reasoning'), undefined);
+  } finally {
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+test('codex keeps previous cumulative values for missing fields and resets only on real decrease', async () => {
+  const homeDir = createTempHome();
+  try {
+    const now = new Date(2026, 4, 10, 15, 0, 0).getTime();
+    const todayTs = new Date(2026, 4, 10, 12, 0, 0).toISOString();
+
+    const rolloutFile = path.join(homeDir, '.codex', 'sessions', 'rollout-partial-fields.jsonl');
+    writeJsonl(
+      rolloutFile,
+      [
+        { timestamp: todayTs, type: 'turn_context', payload: { model: 'gpt-6.1-sol' } },
+        {
+          timestamp: todayTs,
+          payload: {
+            info: {
+              total_token_usage: {
+                input_tokens: 1000,
+                cached_input_tokens: 400,
+                cache_write_input_tokens: 100,
+                output_tokens: 200,
+              },
+            },
+          },
+        },
+        // Omitted cache fields must preserve prev (400 / 100) and NOT reset.
+        {
+          timestamp: todayTs,
+          payload: {
+            info: {
+              total_token_usage: {
+                input_tokens: 1500,
+                output_tokens: 300,
+              },
+            },
+          },
+        },
+        // Present cached_input_tokens advances relative to preserved 400.
+        {
+          timestamp: todayTs,
+          payload: {
+            info: {
+              total_token_usage: {
+                input_tokens: 1800,
+                cached_input_tokens: 450,
+                output_tokens: 350,
+              },
+            },
+          },
+        },
+        // Real decrease in input_tokens resets baseline cleanly (missing fields start at 0).
+        {
+          timestamp: todayTs,
+          payload: {
+            info: {
+              total_token_usage: {
+                input_tokens: 200,
+                output_tokens: 50,
+              },
+            },
+          },
+        },
+        // Real decrease in explicit cached_input_tokens (0 < 50) resets baseline.
+        {
+          timestamp: todayTs,
+          payload: {
+            info: {
+              total_token_usage: {
+                input_tokens: 250,
+                cached_input_tokens: 50,
+                output_tokens: 60,
+              },
+            },
+          },
+        },
+        {
+          timestamp: todayTs,
+          payload: {
+            info: {
+              total_token_usage: {
+                input_tokens: 300,
+                cached_input_tokens: 0,
+                output_tokens: 70,
+              },
+            },
+          },
+        },
+      ],
+      now - 1000
+    );
+
+    const report = await getTokenUsage({ homeDir, now });
+    const codex = report.windows.today.providers.find((p) => p.provider === 'codex');
+    assert.equal(codex.status, 'ok');
+    // Deltas:
+    // 1: raw 1000, cr 400, cw 100, out 200 -> in 500
+    // 2: raw 500,  cr 0,   cw 0,   out 100 -> in 500
+    // 3: raw 300,  cr 50,  cw 0,   out 50  -> in 250
+    // 4: raw 200,  cr 0,   cw 0,   out 50  -> in 200 (reset)
+    // 5: raw 50,   cr 50,  cw 0,   out 10  -> in 0
+    // 6: raw 300,  cr 0,   cw 0,   out 70  -> in 300 (reset on explicit 0 < 50)
+    assert.equal(codex.totals.inputTokens, 1750);
+    assert.equal(codex.totals.cacheReadTokens, 500);
+    assert.equal(codex.totals.cacheWriteTokens, 100);
+    assert.equal(codex.totals.outputTokens, 480);
+  } finally {
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});

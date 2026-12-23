@@ -137,6 +137,13 @@ function hasValidTokenCounts(obj) {
   );
 }
 
+function hasUsableModelCounts(obj) {
+  if (!obj || typeof obj !== 'object') {
+    return false;
+  }
+  return isValidCount(obj.inputTokens) || isValidCount(obj.outputTokens);
+}
+
 function buildRecordsFromEvent(event, row, mtimeMs) {
   const timestampMs =
     parseTimestampMs(event.timestamp) ??
@@ -161,7 +168,7 @@ function buildRecordsFromEvent(event, row, mtimeMs) {
       if (trimmedModel) {
         metadataModels.add(trimmedModel);
       }
-      if (!hasValidTokenCounts(item)) continue;
+      if (!hasUsableModelCounts(item)) continue;
       out.push({
         timestampMs,
         model: trimmedModel || 'unknown',
@@ -180,7 +187,7 @@ function buildRecordsFromEvent(event, row, mtimeMs) {
       if (trimmedModel) {
         metadataModels.add(trimmedModel);
       }
-      if (!hasValidTokenCounts(usage)) continue;
+      if (!hasUsableModelCounts(usage)) continue;
       out.push({
         timestampMs,
         model: trimmedModel || 'unknown',

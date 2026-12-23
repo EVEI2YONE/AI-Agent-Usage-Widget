@@ -6,9 +6,15 @@ const readline = require('node:readline');
 
 const ROLLOUT_PATTERN = /^rollout-.*\.jsonl$/;
 
-function toCount(value) {
+function parseOptionalCount(value) {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (typeof value === 'string' && value.trim() === '') {
+    return null;
+  }
   const n = Number(value);
-  return Number.isFinite(n) && n > 0 ? n : 0;
+  return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
 function parseTimestampMs(value) {
@@ -121,23 +127,46 @@ async function readSessionFile(filePath, mtimeMs, cutoffMs) {
         continue;
       }
 
+      const parsedRawInput = parseOptionalCount(usage.input_tokens);
+      const parsedCacheRead = parseOptionalCount(usage.cached_input_tokens);
+      const parsedCacheWrite = parseOptionalCount(usage.cache_write_input_tokens);
+      const parsedOutput = parseOptionalCount(usage.output_tokens);
+
       const curr = {
-        rawInput: toCount(usage.input_tokens),
-        cacheRead: toCount(usage.cached_input_tokens),
-        cacheWrite: toCount(usage.cache_write_input_tokens),
-        output: toCount(usage.output_tokens),
+        rawInput: parsedRawInput ?? (prev ? prev.rawInput : 0),
+        cacheRead: parsedCacheRead ?? (prev ? prev.cacheRead : 0),
+        cacheWrite: parsedCacheWrite ?? (prev ? prev.cacheWrite : 0),
+        output: parsedOutput ?? (prev ? prev.output : 0),
       };
       const isReset =
         prev !== null &&
-        (curr.rawInput < prev.rawInput ||
-          curr.cacheRead < prev.cacheRead ||
-          curr.cacheWrite < prev.cacheWrite ||
-          curr.output < prev.output);
-      const deltaRawInput = prev === null || isReset ? curr.rawInput : curr.rawInput - prev.rawInput;
-      const deltaCacheRead = prev === null || isReset ? curr.cacheRead : curr.cacheRead - prev.cacheRead;
-      const deltaCacheWrite = prev === null || isReset ? curr.cacheWrite : curr.cacheWrite - prev.cacheWrite;
-      const deltaOutput = prev === null || isReset ? curr.output : curr.output - prev.output;
-      prev = curr;
+        ((parsedRawInput !== null && parsedRawInput < prev.rawInput) ||
+          (parsedCacheRead !== null && parsedCacheRead < prev.cacheRead) ||
+          (parsedCacheWrite !== null && parsedCacheWrite < prev.cacheWrite) ||
+          (parsedOutput !== null && parsedOutput < prev.output));
+
+      let deltaRawInput;
+      let deltaCacheRead;
+      let deltaCacheWrite;
+      let deltaOutput;
+      if (prev === null || isReset) {
+        deltaRawInput = parsedRawInput ?? 0;
+        deltaCacheRead = parsedCacheRead ?? 0;
+        deltaCacheWrite = parsedCacheWrite ?? 0;
+        deltaOutput = parsedOutput ?? 0;
+        prev = {
+          rawInput: deltaRawInput,
+          cacheRead: deltaCacheRead,
+          cacheWrite: deltaCacheWrite,
+          output: deltaOutput,
+        };
+      } else {
+        deltaRawInput = curr.rawInput - prev.rawInput;
+        deltaCacheRead = curr.cacheRead - prev.cacheRead;
+        deltaCacheWrite = curr.cacheWrite - prev.cacheWrite;
+        deltaOutput = curr.output - prev.output;
+        prev = curr;
+      }
 
       const inputTokens = Math.max(0, deltaRawInput - deltaCacheRead - deltaCacheWrite);
       const hasDelta =

@@ -1,0 +1,77 @@
+{
+  "name": "agent-usage-widget",
+  "displayName": "Agent Usage Widget",
+  "description": "Displays plan usage limits and estimated local API token costs for Claude Code, OpenAI Codex, Antigravity, and Grok.",
+  "version": "0.1.0",
+  "publisher": "local",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished",
+    "onView:agentUsageWidget.view",
+    "onCommand:agentUsageWidget.refresh",
+    "onCommand:agentUsageWidget.focus"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "agentUsageWidget",
+          "title": "Agent Usage",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "agentUsageWidget": [
+        {
+          "type": "webview",
+          "id": "agentUsageWidget.view",
+          "name": "Agent Usage"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "agentUsageWidget.refresh",
+        "title": "Refresh Agent Usage",
+        "category": "Agent Usage",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "agentUsageWidget.focus",
+        "title": "Focus Agent Usage",
+        "category": "Agent Usage"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "agentUsageWidget.refresh",
+          "when": "view == agentUsageWidget.view",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Agent Usage Widget",
+      "properties": {
+        "agentUsageWidget.refreshIntervalMinutes": {
+          "type": "number",
+          "default": 5,
+          "minimum": 1,
+          "maximum": 1440,
+          "description": "Interval in minutes between automatic agent usage refreshes (1-1440)."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node --test test/limits.test.js test/tokens.test.js test/webview.test.js"
+  }
+}
