@@ -31,14 +31,19 @@ function bucketOrder(bucket) {
 
 async function getLimits(options) {
   const opts = normalizeOptions(options);
-  const exePath = path.join(opts.homeDir, '.gemini', 'bin', 'agy.exe');
+  const legacyInstall = path.join(opts.homeDir, '.gemini', 'bin', 'agy.exe');
+  const localAppData = process.env.LOCALAPPDATA || path.join(opts.homeDir, 'AppData', 'Local');
+  const windowsInstall = path.join(localAppData, 'agy', 'bin', 'agy.exe');
+  const args = ['usage', '--json'];
+  const execOptions = { cwd: opts.tmpDir, timeout: opts.timeoutMs };
 
   let stdout;
   try {
-    const res = await runExecFile(opts.execFile, exePath, ['usage', '--json'], {
-      cwd: opts.tmpDir,
-      timeout: opts.timeoutMs,
-    });
+    const res = await runExecFile(opts.execFile, legacyInstall, args, execOptions)
+      .catch((err) => {
+        if (err?.code !== 'ENOENT') throw err;
+        return runExecFile(opts.execFile, windowsInstall, args, execOptions);
+      });
     stdout = res.stdout;
   } catch (err) {
     return makeSnapshot({
