@@ -4,6 +4,9 @@
 # Build output of app/build.cmd
 app/UsageWidget.exe
 
+# Build output of tray/build.cmd
+tray/*.exe
+
 # Local git worktrees created by build agents
 .claude/
 
