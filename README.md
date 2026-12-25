@@ -6,6 +6,7 @@ This repository holds separate implementations for different platforms. Each run
 |---|---|---|
 | Claude Code widget engine and Windows standalone app | repository root (`usage-engine.js`, `app/`) | below |
 | VS Code extension | `vscode/` | [vscode/README.md](vscode/README.md) |
+| Windows tray popup | `tray/` | [tray/README.md](tray/README.md) |
 
 ---
 
