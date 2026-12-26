@@ -29,6 +29,16 @@ async function getLimits(options) {
     });
     stdout = res.stdout;
   } catch (err) {
+    // Report the known CLI limitation without displaying arbitrary process output.
+    if (err?.code === 1 && err.message?.trimEnd().endsWith('Run /usage inside grok instead.')) {
+      return makeSnapshot({
+        provider: PROVIDER,
+        label: LABEL,
+        status: 'unavailable',
+        fetchedAt: opts.fetchedAt,
+        error: 'Plan usage is available through /usage inside Grok',
+      });
+    }
     return makeSnapshot({
       provider: PROVIDER,
       label: LABEL,

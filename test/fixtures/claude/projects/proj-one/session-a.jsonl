@@ -1,0 +1,9 @@
+{"type":"assistant","timestamp":"2026-11-11T16:50:00.000Z","requestId":"req_A","message":{"id":"msg_A","model":"fixture-model","usage":{"input_tokens":100,"cache_creation_input_tokens":50,"cache_read_input_tokens":1000,"output_tokens":20}}}
+{"type":"assistant","timestamp":"2026-11-11T16:50:01.000Z","requestId":"req_A","message":{"id":"msg_A","model":"fixture-model","usage":{"input_tokens":100,"cache_creation_input_tokens":50,"cache_read_input_tokens":1000,"output_tokens":20}}}
+{"type":"assistant","timestamp":"2026-11-11T16:50:02.000Z","message":{"id":"msg_X","usage":{"input_tokens":
+{"type":"user","timestamp":"2026-11-11T16:51:00.000Z","message":{"role":"user","content":"fixture"}}
+{"type":"assistant","timestamp":"2026-11-11T15:00:00.000Z","requestId":"req_B","message":{"id":"msg_B","usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":5}}}
+{"type":"assistant","timestamp":"2026-11-11T16:30:00.000Z","requestId":"req_C","message":{"id":"msg_C","usage":{"input_tokens":4,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":3}}}
+{"type":"assistant","timestamp":"2026-11-11T16:30:02.000Z","requestId":"req_C","message":{"id":"msg_C","usage":{"input_tokens":4,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":40}}}
+{"type":"assistant","requestId":"req_N","message":{"id":"msg_N","usage":{"input_tokens":999,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":999}}}
+{"type":"assistant","timestamp":"2026-11-11T16:40:00.000Z","requestId":"req_Z","message":{"id":"msg_Z","usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}}

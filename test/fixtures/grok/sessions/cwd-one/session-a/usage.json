@@ -1,0 +1,18 @@
+{
+  "sessionId": "fixture-session-a",
+  "updatedAt": "2026-11-11T16:30:00.000Z",
+  "session": {
+    "inputTokens": 1000,
+    "outputTokens": 300,
+    "cachedReadTokens": 400,
+    "cacheCreationTokens": 100,
+    "reasoningTokens": 50,
+    "totalTokens": 1300,
+    "modelCalls": 2,
+    "turnCount": 2
+  },
+  "turns": [
+    {"turnNumber": 1, "endedAt": "2026-11-11T14:00:00.000Z", "inputTokens": 600, "outputTokens": 200, "cachedReadTokens": 300, "cacheCreationTokens": 0, "reasoningTokens": 20, "totalTokens": 800, "mode": "fixture"},
+    {"turnNumber": 2, "endedAt": "2026-11-11T16:30:00.000Z", "inputTokens": 400, "outputTokens": 100, "cachedReadTokens": 100, "cacheCreationTokens": 100, "reasoningTokens": 30, "totalTokens": 500, "mode": "fixture"}
+  ]
+}

@@ -1,0 +1,2 @@
+{"type":"turn_started","ts":"2026-11-11T13:59:00.000Z","turn_number":1,"session_id":"fixture-session-a"}
+{"type":"turn_ended","ts":"2026-11-11T14:00:00.000Z","outcome":"fixture"}
