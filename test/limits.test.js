@@ -5,6 +5,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { EventEmitter } = require('node:events');
+const { PassThrough } = require('node:stream');
 
 const { getLimits: getClaudeLimits } = require('../src/limits/claude');
 const { getLimits: getCodexLimits } = require('../src/limits/codex');
@@ -304,6 +306,175 @@ test('codex returns unavailable when no rollout files exist', async (t) => {
   assert.equal(snap.status, 'unavailable');
   assert.equal(snap.sourceAgeSec, null);
   assert.deepEqual(snap.windows, []);
+});
+
+function fakeAppServer(result, opts = {}) {
+  const state = { kills: 0 };
+  const spawn = () => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stdin = new PassThrough();
+    child.kill = () => {
+      state.kills += 1;
+    };
+    child.stdin.on('data', (chunk) => {
+      for (const line of String(chunk).split('\n').filter(Boolean)) {
+        const { id } = JSON.parse(line);
+        if (id === 1) {
+          child.stdout.write(`${JSON.stringify({ id: 1, ...(opts.init || { result: {} }) })}\n`);
+        }
+        if (id === 2) child.stdout.write(`${JSON.stringify({ id: 2, ...result })}\n`);
+      }
+    });
+    return child;
+  };
+  spawn.state = state;
+  return spawn;
+}
+
+function writeCodexExe(homeDir) {
+  writeFile(path.join(homeDir, 'AppData', 'Local', 'OpenAI', 'Codex', 'bin', 'abc', 'codex.exe'), '');
+}
+
+test('codex prefers live app-server limits over rollout files', async (t) => {
+  const { homeDir, tmpDir } = makeTempFixture(t);
+  writeCodexExe(homeDir);
+  const resetsAt = Math.floor(FIXED_NOW_MS / 1000) + 3600;
+  writeFile(
+    path.join(homeDir, '.codex', 'sessions', 'rollout-local.jsonl'),
+    JSON.stringify({
+      payload: {
+        rate_limits: {
+          plan_type: 'plus',
+          primary: { used_percent: 99, window_minutes: 300, resets_at: resetsAt },
+        },
+      },
+    }) + '\n',
+    FIXED_NOW_MS - 30 * 1000
+  );
+  const spawn = fakeAppServer({
+    result: {
+      rateLimits: {
+        planType: 'team',
+        primary: { usedPercent: 8, windowDurationMins: 300, resetsAt },
+        secondary: { usedPercent: 88, windowDurationMins: 10080, resetsAt },
+      },
+    },
+  });
+
+  const snap = await getCodexLimits({ homeDir, tmpDir, now: FIXED_NOW_MS, spawn });
+
+  assert.equal(snap.status, 'ok');
+  assert.equal(snap.plan, 'team');
+  assert.equal(snap.sourceAgeSec, null);
+  assert.equal(spawn.state.kills, 1);
+  assert.deepEqual(
+    snap.windows.map((w) => [w.label, w.usedPercent, w.stale]),
+    [['Primary (5h)', 8, false], ['Secondary (Weekly)', 88, false]]
+  );
+});
+
+test('codex falls back cleanly on app-server stream/init errors and empty newest rollout', async (t) => {
+  const { homeDir, tmpDir } = makeTempFixture(t);
+  writeCodexExe(homeDir);
+  const dir = path.join(homeDir, '.codex', 'sessions');
+  const primary = { used_percent: 20, window_minutes: 300, resets_at: FIXED_NOW_MS / 1000 + 60 };
+  writeFile(
+    path.join(dir, 'rollout-old.jsonl'),
+    JSON.stringify({ payload: { rate_limits: { primary } } }),
+    FIXED_NOW_MS - 600 * 1000
+  );
+  writeFile(
+    path.join(dir, 'rollout-empty-limits.jsonl'),
+    JSON.stringify({ payload: { rate_limits: {} } }),
+    FIXED_NOW_MS - 10 * 1000
+  );
+  writeFile(path.join(dir, 'rollout-new.jsonl'), '{"payload":{}}', FIXED_NOW_MS - 5 * 1000);
+
+  const initErrSpawn = fakeAppServer({}, { init: { error: { message: 'init failed' } } });
+  const snap = await getCodexLimits({
+    homeDir,
+    tmpDir,
+    now: FIXED_NOW_MS,
+    timeoutMs: 5000,
+    spawn: initErrSpawn,
+  });
+
+  assert.equal(snap.status, 'ok');
+  assert.equal(snap.sourceAgeSec, 600);
+  assert.equal(snap.windows[0].usedPercent, 20);
+  assert.equal(initErrSpawn.state.kills, 1);
+
+  const brokenStreamSpawn = () => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stdin = new PassThrough();
+    child.stdin.write = () => {
+      throw new Error('EPIPE');
+    };
+    child.kill = () => {};
+    return child;
+  };
+  const fallbackSnap = await getCodexLimits({
+    homeDir,
+    tmpDir,
+    now: FIXED_NOW_MS,
+    spawn: brokenStreamSpawn,
+  });
+  assert.equal(fallbackSnap.status, 'ok');
+  assert.equal(fallbackSnap.windows[0].usedPercent, 20);
+});
+
+test('codex parses trailing app-server response on close and reports null sourceAgeSec when no rollout matches', async (t) => {
+  const { homeDir, tmpDir } = makeTempFixture(t);
+  writeCodexExe(homeDir);
+  const resetsAt = Math.floor(FIXED_NOW_MS / 1000) + 3600;
+  const trailingSpawn = () => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stdin = new PassThrough();
+    child.kill = () => {};
+    child.stdin.on('data', (chunk) => {
+      for (const line of String(chunk).split('\n').filter(Boolean)) {
+        const { id } = JSON.parse(line);
+        if (id === 1) child.stdout.write('{"id":1,"result":{}}\n');
+        if (id === 2) {
+          child.stdout.write(
+            JSON.stringify({
+              id: 2,
+              result: {
+                rateLimits: {
+                  planType: 'pro',
+                  primary: { usedPercent: 15, windowDurationMins: 300, resetsAt },
+                },
+              },
+            })
+          );
+          child.emit('exit', 0);
+          child.emit('close', 0);
+        }
+      }
+    });
+    return child;
+  };
+
+  const liveSnap = await getCodexLimits({ homeDir, tmpDir, now: FIXED_NOW_MS, spawn: trailingSpawn });
+  assert.equal(liveSnap.status, 'ok');
+  assert.equal(liveSnap.windows[0].usedPercent, 15);
+
+  writeFile(
+    path.join(homeDir, '.codex', 'sessions', 'rollout-only-empty.jsonl'),
+    '{"payload":{}}\n',
+    FIXED_NOW_MS - 300 * 1000
+  );
+  const noneSnap = await getCodexLimits({
+    homeDir,
+    tmpDir,
+    now: FIXED_NOW_MS,
+    spawn: fakeAppServer({ error: { message: 'nope' } }),
+  });
+  assert.equal(noneSnap.status, 'unavailable');
+  assert.equal(noneSnap.sourceAgeSec, null);
 });
 
 test('antigravity maps buckets and ignores missing or 1970 reset_time', async (t) => {

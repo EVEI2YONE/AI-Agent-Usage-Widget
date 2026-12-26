@@ -8,6 +8,7 @@ Zero npm dependencies, plain CommonJS, no build step.
 
 - **Activity Bar view (`Agent Usage`)**: Plan limit cards first, one per tool, with usage bars that shift color at **75%** (warning) and **90%** (critical) using VS Code theme variables (light and dark).
   - Shows percent used, reset time in local time (raw `resetText` when `resetAt` is unavailable), stale/age hints (e.g., Codex rollout file age), and provider error lines.
+  - Codex limits are read live through `codex app-server` (the desktop app's `codex.exe`). If that fails, they come from the recent session rollout files and are shown with their age.
 - **Status bar item**: Highest used percent per tool (e.g. `Claude 69% · Codex 57% · AG 14% · Grok 58%`). Clicking focuses the panel.
 - **Tokens & estimated cost** (collapsed `<details>`): Today and Last 7 days per tool and per model.
   - Blank cost cell for unpriced models.
