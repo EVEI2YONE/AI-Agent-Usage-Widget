@@ -574,14 +574,15 @@ body {
   display: inline-block;
   padding: 1px 5px;
   border-radius: 3px;
-  font-size: 0.8em;
+  font-size: 0.85em;
   line-height: 1.3;
   border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.35));
-  color: var(--vscode-descriptionForeground);
-  background: var(--vscode-badge-background, transparent);
+  color: var(--vscode-foreground);
+  background: transparent;
 }
 .badge-plan {
   color: var(--vscode-badge-foreground, var(--vscode-foreground));
+  background: var(--vscode-badge-background, transparent);
   border-color: transparent;
 }
 .badge-stale {
