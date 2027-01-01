@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const childProcess = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
 
@@ -12,6 +13,7 @@ const { getLimits: getClaudeLimits } = require('../src/limits/claude');
 const { getLimits: getCodexLimits } = require('../src/limits/codex');
 const { getLimits: getAntigravityLimits } = require('../src/limits/antigravity');
 const { getLimits: getGrokLimits } = require('../src/limits/grok');
+const { getLimits: getGrokBotLimits } = require('../src/limits/grok-bot');
 const { getAllLimits } = require('../src/limits');
 
 const FIXED_NOW_ISO = '2026-12-23T15:00:00.000Z';
@@ -700,7 +702,117 @@ test('grok handles ok response with partialFailure, stale reset, service error, 
   assert.equal(missingSnap.error, 'Grok CLI not found');
 });
 
-test('getAllLimits returns all 4 providers in order and isolates failures', async (t) => {
+test('Grok Bot reads its bridge, preserving date-only resets and optional usage details', async () => {
+  const resetAt = '2026-12-30T15:00:00Z';
+  const usage = {
+    plan: 'SuperGrok',
+    weeklyUsagePercent: 15.37939167022705,
+    weeklyLimit: null,
+    onDemandMonthlyLimit: 'None',
+    resetDate: 'Dec 30',
+    resetsIn: '7 days',
+    usagePeriod: 'Dec 23 – Dec 30',
+    resetAt: null,
+    tokens: null,
+  };
+  const opts = {
+    now: FIXED_NOW_MS,
+    execFile(file, args, options, cb) {
+      assert.equal(path.basename(file), 'grokbot.exe');
+      const timeout = opts.timeoutMs ?? 12000;
+      const expectedArgs = ['usage', '--json', '--summary', '--timeout', timeout === 12000 ? '10' : '1'];
+      if (opts.grokBotInteractive) expectedArgs.push('--activate');
+      assert.deepEqual(args, expectedArgs);
+      assert.equal(options.timeout, timeout);
+      assert.equal(options.windowsHide, true);
+      assert.equal(options.shell, undefined);
+      queueMicrotask(() => cb(null, JSON.stringify(usage), ''));
+    },
+  };
+  const snap = await getGrokBotLimits(opts);
+  assert.equal(snap.plan, 'SuperGrok');
+  assert.equal(snap.status, 'ok');
+  assert.deepEqual(snap.windows, [{
+    id: 'weekly',
+    label: 'Weekly usage',
+    usedPercent: 15.38,
+    resetText: 'on Dec 30 (in 7 days)',
+    resetAt: null,
+    stale: false,
+    detail: 'Dec 23 – Dec 30 · On-demand monthly limit: None',
+  }]);
+  Object.assign(usage, { resetAt, weeklyLimit: '200 messages', tokens: { inputTokens: 42 } });
+  const exact = await getGrokBotLimits(opts);
+  assert.equal(exact.windows[0].resetAt, '2026-12-30T15:00:00.000Z');
+  assert.match(exact.windows[0].detail, /Weekly limit: 200 messages/);
+  assert.match(exact.windows[0].detail, /Input tokens: 42/);
+  const expired = await getGrokBotLimits({ ...opts, now: resetAt });
+  assert.equal(expired.windows[0].stale, true);
+  assert.match(expired.windows[0].detail, /Last reported: 15.38% used/);
+
+  Object.assign(usage, {
+    weeklyUsagePercent: 0,
+    resetDate: null,
+    resetAt: null,
+    resetsIn: null,
+    weeklyLimit: null,
+    onDemandMonthlyLimit: null,
+    usagePeriod: null,
+    tokens: null,
+  });
+  opts.timeoutMs = 1800;
+  opts.grokBotInteractive = true;
+  const summary = await getGrokBotLimits(opts);
+  assert.equal(summary.status, 'ok');
+  assert.equal(summary.plan, 'SuperGrok');
+  assert.equal(summary.windows[0].usedPercent, 0);
+  assert.equal(summary.windows[0].resetText, null);
+  assert.equal(summary.windows[0].resetAt, null);
+  assert.equal(summary.windows[0].detail, null);
+});
+
+test('Grok Bot retains the last reading as stale when its bridge times out', async (t) => {
+  let error = null;
+  t.mock.method(childProcess, 'execFile', (_file, _args, _opts, cb) => {
+    cb(error, '{"plan":"SuperGrok","weeklyUsagePercent":24,"resetDate":"Dec 30"}', '');
+  });
+  assert.equal((await getGrokBotLimits({ now: FIXED_NOW_MS })).status, 'ok');
+
+  error = Object.assign(new Error('terminated'), { killed: true });
+  const stale = await getGrokBotLimits({ now: FIXED_NOW_MS + 30000 });
+  assert.equal(stale.plan, 'SuperGrok');
+  assert.equal(stale.status, 'unavailable');
+  assert.equal(stale.sourceAgeSec, 30);
+  assert.equal(stale.error, 'Command timed out');
+  assert.deepEqual(stale.windows, [{
+    id: 'weekly',
+    label: 'Weekly usage',
+    usedPercent: 0,
+    resetText: null,
+    resetAt: null,
+    stale: true,
+    detail: 'Last reported: 24% used',
+  }]);
+
+  error = Object.assign(new Error('not installed'), { code: 'ENOENT' });
+  assert.deepEqual((await getGrokBotLimits()).windows, []);
+});
+
+test('Grok Bot reports unavailable and invalid results without fabricated usage', async () => {
+  const invalidJson = await getGrokBotLimits({
+    execFile: (_f, _a, _o, cb) => cb(null, 'unexpected output', ''),
+  });
+  assert.equal(invalidJson.status, 'error');
+  assert.equal(invalidJson.error, 'Invalid JSON from Grok Bot bridge');
+  const unavailable = await getGrokBotLimits({
+    execFile: (_f, _a, _o, cb) => cb(null, '{"plan":"SuperGrok","weeklyUsagePercent":null}', ''),
+  });
+  assert.equal(unavailable.status, 'unavailable');
+  assert.equal(unavailable.plan, 'SuperGrok');
+  assert.deepEqual(unavailable.windows, []);
+});
+
+test('getAllLimits returns providers in order and isolates failures', async (t) => {
   const { homeDir, tmpDir } = makeTempFixture(t);
 
   const claudeBin = path.join(
@@ -730,6 +842,10 @@ test('getAllLimits returns all 4 providers in order and isolates failures', asyn
   );
 
   const execFile = (file, _args, _opts, cb) => {
+    if (file.endsWith('grokbot.exe')) {
+      cb(Object.assign(new Error('not installed'), { code: 'ENOENT' }), '', '');
+      return;
+    }
     if (file.endsWith('claude.exe')) {
       throw new Error('Unexpected sync throw');
     }
@@ -746,7 +862,7 @@ test('getAllLimits returns all 4 providers in order and isolates failures', asyn
 
   assert.deepEqual(
     results.map((r) => r.provider),
-    ['claude', 'codex', 'antigravity', 'grok']
+    ['claude', 'codex', 'antigravity', 'grok', 'grok-bot']
   );
   assert.equal(results[0].status, 'error');
   assert.equal(results[0].error, 'Claude Code CLI failed');
@@ -756,6 +872,9 @@ test('getAllLimits returns all 4 providers in order and isolates failures', asyn
   assert.equal(results[2].status, 'unavailable');
   assert.equal(results[3].status, 'ok');
   assert.equal(results[3].windows[0].usedPercent, 12);
+  assert.equal(results[4].status, 'unavailable');
+  assert.deepEqual(results[4].windows, []);
+  assert.equal(results[4].error, 'Grok Bot bridge not found');
 });
 
 test('provider errors never leak stderr, err.message, emails, or Grok free-form text', async (t) => {
