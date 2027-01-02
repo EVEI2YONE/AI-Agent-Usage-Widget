@@ -7,7 +7,7 @@ const webview = require('../src/webview');
 test('Grok Bot is shown in the panel without adding a status bar meter', () => {
   const bot = { provider: 'grok-bot', label: 'Grok Bot', status: 'unavailable', windows: [], error: 'Check Grok Bot Settings → Usage & billing for usage' };
   const html = webview.renderLimitsSection([bot]);
-  assert.match(html, /Grok Bot/);
+  assert.match(html, /Grok Bot\/Build/);
   assert.match(html, /Usage &amp; billing/);
   assert.equal(webview.formatStatusBarText([bot]), '');
 });
@@ -47,6 +47,21 @@ test('Copilot renders known quotas and preserves unlimited and unknown without m
   assert.equal((html.match(/role="progressbar"/g) || []).length, 1);
   assert.doesNotMatch(webview.formatStatusBarTooltip([copilot]), /Completions 0%/);
   assert.match(webview.formatStatusBarTooltip([copilot]), /Weekly \(stale\)/);
+});
+
+test('Grok Build fallback replaces failed Bot presentation in one card', () => {
+  const html = webview.renderLimitsSection([{
+    provider: 'grok-bot', label: 'Grok Bot', status: 'unavailable', plan: 'Old Bot plan',
+    error: 'Bot unavailable', sourceAgeSec: 60,
+    windows: [{ label: 'Old Bot quota', stale: true, usedPercent: 0 }],
+    grokBuildFallback: { plan: 'Premium Active', usedPercent: 0, resetText: 'Weekly usage resets on Jan 7' },
+  }]);
+  assert.match(html, /Grok Bot\/Build/);
+  assert.match(html, /Premium Active/);
+  assert.match(html, /aria-label="Weekly usage" aria-valuenow="0"/);
+  assert.match(html, /Weekly usage resets on Jan 7/);
+  assert.equal((html.match(/role="progressbar"/g) || []).length, 1);
+  assert.doesNotMatch(html, /Bot unavailable|Old Bot|badge-age|badge-stale|data-reset-at|Shared pool unverified|Grok Build desktop/);
 });
 
 function sampleLimits() {

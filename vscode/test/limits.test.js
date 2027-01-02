@@ -772,6 +772,52 @@ test('Grok Bot reads its bridge, preserving date-only resets and optional usage 
   assert.equal(summary.windows[0].detail, null);
 });
 
+test('Grok Bot prefers live usage and keeps desktop fallback separate', {
+  skip: process.platform !== 'win32',
+}, async (t) => {
+  const { homeDir, tmpDir } = makeTempFixture(t);
+  const original = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = homeDir;
+  t.after(() => {
+    if (original === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = original;
+  });
+  const script = path.join(homeDir, 'skills', 'agent-team', 'scripts', 'Read-GrokBuildVisibleUsage.ps1');
+  writeFile(script, '', FIXED_NOW_MS);
+  let primary = { plan: 'SuperGrok', weeklyUsagePercent: 24 };
+  const desktop = { installed: true, visible: true, plan: 'Premium Active', usedPercent: 0,
+    resetText: 'Weekly usage resets on Jan 7', error: null };
+  let desktopCalls = 0;
+  const options = { homeDir, tmpDir, now: FIXED_NOW_MS, execFile(file, args, opts, cb) {
+    if (file.endsWith('powershell.exe')) {
+      assert.equal(args.at(-1), script);
+      assert.equal(opts.timeout, 4000);
+      desktopCalls++;
+      cb(null, JSON.stringify(desktop), '');
+    } else {
+      cb(null, JSON.stringify(primary), '');
+    }
+  } };
+  assert.equal((await getGrokBotLimits(options)).windows[0].usedPercent, 24);
+  assert.equal(desktopCalls, 0);
+
+  primary.resetAt = '2026-12-20T12:00:00Z';
+  const stale = await getGrokBotLimits(options);
+  assert.equal(stale.windows[0].stale, true);
+  assert.equal(stale.plan, 'SuperGrok');
+  assert.deepEqual(stale.grokBuildFallback, {
+    plan: 'Premium Active', usedPercent: 0, resetText: 'Weekly usage resets on Jan 7',
+  });
+
+  primary = { weeklyUsagePercent: null };
+  desktop.resetText = null;
+  const missing = await getGrokBotLimits(options);
+  assert.deepEqual(missing.windows, []);
+  assert.equal(missing.grokBuildFallback.resetText, null);
+  desktop.visible = false;
+  assert.equal((await getGrokBotLimits(options)).grokBuildFallback, undefined);
+});
+
 test('Grok Bot retains the last reading as stale when its bridge times out', async (t) => {
   let error = null;
   t.mock.method(childProcess, 'execFile', (_file, _args, _opts, cb) => {
