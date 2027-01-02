@@ -223,16 +223,24 @@ function formatStatusBarTooltip(limits, lastUpdated) {
   return lines.join('\n');
 }
 
-function renderWindowRow(win, hideStaleMeter = false, hideLabel = false) {
+function windowShowsMeter(win, hideStaleMeter = false) {
+  return win?.usedPercent !== null && !(hideStaleMeter && win && win.stale);
+}
+
+function renderWindowPercent(win) {
   const pct = getWindowUsedPercent(win);
-  const pctText = formatPercent(pct);
+  return `<span class="win-pct level-${escapeHtml(getBarLevel(pct))}">${escapeHtml(formatPercent(pct))}</span>`;
+}
+
+function renderWindowRow(win, hideStaleMeter = false, hideLabel = false, hideHeader = false) {
+  const pct = getWindowUsedPercent(win);
   const pctAttr = String(Math.round(pct * 100) / 100);
   const level = getBarLevel(pct);
   const reset = formatReset(win);
   const label = win && (win.label || win.id) ? String(win.label || win.id) : 'Window';
   const detail = win && typeof win.detail === 'string' && win.detail.trim() ? win.detail.trim() : null;
   const staleBadge = win && win.stale ? '<span class="badge badge-stale">Stale</span>' : '';
-  const showMeter = win?.usedPercent !== null && !(hideStaleMeter && win && win.stale);
+  const showMeter = windowShowsMeter(win, hideStaleMeter);
   const labelHtml = hideLabel
     ? (staleBadge ? `    <span class="win-label">${staleBadge}</span>` : '')
     : `    <span class="win-label">${escapeHtml(label)}${staleBadge}</span>`;
@@ -250,10 +258,10 @@ function renderWindowRow(win, hideStaleMeter = false, hideLabel = false) {
 
   return [
     '<div class="limit-window">',
-    '  <div class="win-header">',
-    labelHtml,
-    showMeter ? `    <span class="win-pct level-${escapeHtml(level)}">${escapeHtml(pctText)}</span>` : '',
-    '  </div>',
+    hideHeader ? '' : '  <div class="win-header">',
+    hideHeader ? '' : labelHtml,
+    hideHeader || !showMeter ? '' : `    ${renderWindowPercent(win)}`,
+    hideHeader ? '' : '  </div>',
     showMeter ? `  <div class="bar-track" role="progressbar" aria-label="${escapeHtml(label)}" aria-valuenow="${escapeHtml(pctAttr)}" aria-valuemin="0" aria-valuemax="100">
     <div class="bar-fill bar-${escapeHtml(level)}" data-percent="${escapeHtml(pctAttr)}"></div>
   </div>` : '',
@@ -280,13 +288,13 @@ function hasFreshWindow(snap) {
   return snapshotStatus(snap) === 'ok' && snapshotWindows(snap).some((win) => win && !win.stale);
 }
 
-function renderStatusBadges(snap) {
+function renderStatusBadges(snap, omitPlan = false) {
   const status = snapshotStatus(snap);
   const plan = snapshotPlan(snap);
   const age = snap ? formatAge(snap.sourceAgeSec) : null;
   const hasStaleWindow = snapshotWindows(snap).some((win) => win && win.stale);
   const badges = [];
-  if (plan) {
+  if (plan && !omitPlan) {
     badges.push(`<span class="badge badge-plan">${escapeHtml(plan)}</span>`);
   }
   if (age) {
@@ -301,12 +309,12 @@ function renderStatusBadges(snap) {
   return badges;
 }
 
-function renderProviderBody(snap, hideStaleMeter = false, hideLabel = false) {
+function renderProviderBody(snap, hideStaleMeter = false, hideLabel = false, hideHeader = false) {
   const status = snapshotStatus(snap);
   const windows = snapshotWindows(snap);
   const bodyParts = [];
   if (windows.length > 0) {
-    bodyParts.push(windows.map((win) => renderWindowRow(win, hideStaleMeter, hideLabel)).join('\n'));
+    bodyParts.push(windows.map((win) => renderWindowRow(win, hideStaleMeter, hideLabel, hideHeader)).join('\n'));
   } else if (status === 'ok') {
     bodyParts.push('<div class="muted small">No active limit windows.</div>');
   }
@@ -386,15 +394,34 @@ function resolveGrokBotSnapshot(botSnap) {
   };
 }
 
-function renderGrokEntry(title, snap, hideStaleMeter = false) {
+function grokCardPlan(bot, build) {
+  const botPlan = snapshotPlan(bot);
+  const buildPlan = snapshotPlan(build);
+  if (botPlan && buildPlan && botPlan.toLowerCase() !== buildPlan.toLowerCase()) {
+    return null;
+  }
+  return botPlan || buildPlan;
+}
+
+function grokEntryPercentWindow(snap, hideStaleMeter = false) {
+  const windows = snapshotWindows(snap);
+  if (windows.length !== 1 || !windowShowsMeter(windows[0], hideStaleMeter)) {
+    return null;
+  }
+  return windows[0];
+}
+
+function renderGrokEntry(title, snap, hideStaleMeter = false, omitPlan = false) {
   const status = snapshotStatus(snap);
-  const badges = renderStatusBadges(snap);
-  const bodyParts = renderProviderBody(snap, hideStaleMeter, true);
+  const badges = renderStatusBadges(snap, omitPlan);
+  const percentWindow = grokEntryPercentWindow(snap, hideStaleMeter);
+  const bodyParts = renderProviderBody(snap, hideStaleMeter, true, Boolean(percentWindow));
   return [
     `<section class="grok-entry status-${escapeHtml(status)}" data-provider="${escapeHtml(snap && snap.provider ? snap.provider : '')}">`,
     '  <div class="grok-entry-header">',
     `    <h3 class="grok-entry-title">${escapeHtml(title)}</h3>`,
     badges.length > 0 ? `    <div class="card-badges">${badges.join('')}</div>` : '',
+    percentWindow ? `    ${renderWindowPercent(percentWindow)}` : '',
     '  </div>',
     `  <div class="grok-entry-body">${bodyParts.join('\n')}</div>`,
     '</section>',
@@ -411,18 +438,23 @@ function renderGrokCard(botSnap, buildSnap) {
   const status = botOk || buildOk
     ? 'ok'
     : (snapshotStatus(bot) === 'error' || snapshotStatus(build) === 'error' ? 'error' : 'unavailable');
+  const cardPlan = grokCardPlan(bot, build);
+  const omitPlan = Boolean(cardPlan);
 
   return [
     `<article class="card status-${escapeHtml(status)}" data-provider="grok">`,
     '  <div class="card-header">',
     '    <h2 class="card-title">Grok</h2>',
+    cardPlan ? `    <div class="card-badges"><span class="badge badge-plan">${escapeHtml(cardPlan)}</span></div>` : '',
     '  </div>',
     '  <div class="card-body">',
-    renderGrokEntry('Grok Bot', bot, true),
-    renderGrokEntry('Grok Build', build, false),
+    renderGrokEntry('Grok Bot', bot, true, omitPlan),
+    renderGrokEntry('Grok Build', build, false, omitPlan),
     '  </div>',
     '</article>',
-  ].join('\n');
+  ]
+    .filter(Boolean)
+    .join('\n');
 }
 
 function renderLimitsSection(limits, options = {}) {
@@ -753,6 +785,9 @@ body {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 4px 6px;
+}
+.grok-entry-header .win-pct {
+  margin-left: auto;
 }
 .grok-entry-title {
   margin: 0;

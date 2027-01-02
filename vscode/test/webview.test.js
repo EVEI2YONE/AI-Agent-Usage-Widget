@@ -5,12 +5,12 @@ const assert = require('node:assert/strict');
 const webview = require('../src/webview');
 
 test('Grok Bot is shown in the panel without adding a status bar meter', () => {
-  const bot = { provider: 'grok-bot', label: 'Grok Bot', status: 'unavailable', windows: [], error: 'Check Grok Bot Settings → Usage & billing for usage' };
+  const bot = { provider: 'grok-bot', label: 'Grok Bot', status: 'unavailable', windows: [], error: 'Sign in to Grok Bot to read usage' };
   const html = webview.renderLimitsSection([bot]);
   assert.match(html, /<h2 class="card-title">Grok<\/h2>/);
   assert.match(html, /<h3 class="grok-entry-title">Grok Bot<\/h3>/);
   assert.match(html, /<h3 class="grok-entry-title">Grok Build<\/h3>/);
-  assert.match(html, /Usage &amp; billing/);
+  assert.match(html, /Sign in to Grok Bot to read usage/);
   assert.equal((html.match(/<article /g) || []).length, 1);
   assert.equal(webview.formatStatusBarText([bot]), '');
 });
@@ -77,6 +77,51 @@ test('Grok Bot and Grok Build stay as separate entries in one card', () => {
   assert.doesNotMatch(html, /Grok Bot\/Build/);
   assert.doesNotMatch(html, /<span class="win-label">Usage/);
   assert.doesNotMatch(html, /<span class="win-label">Weekly usage/);
+});
+
+test('Grok card puts one plan badge at the top when only one plan shows or the plans match', () => {
+  const onlyBuild = webview.renderLimitsSection([
+    {
+      provider: 'grok-bot', label: 'Grok Bot', status: 'unavailable',
+      windows: [], error: 'Sign in to Grok Bot to read usage',
+    },
+    {
+      provider: 'grok', label: 'Grok', status: 'ok', plan: 'Premium',
+      windows: [{ id: 'weekly', label: 'Usage', usedPercent: 23.4, resetAt: '2027-01-06T04:47:53.298Z' }],
+    },
+  ]);
+  assert.match(onlyBuild, /<h2 class="card-title">Grok<\/h2>\s*<div class="card-badges"><span class="badge badge-plan">Premium<\/span><\/div>/);
+  assert.equal((onlyBuild.match(/badge-plan/g) || []).length, 1);
+
+  const unified = webview.renderLimitsSection([
+    {
+      provider: 'grok', label: 'Grok', status: 'ok', plan: 'Premium',
+      windows: [{ id: 'weekly', label: 'Usage', usedPercent: 23.4 }],
+    },
+    {
+      provider: 'grok-bot', label: 'Grok Bot', status: 'ok', plan: 'premium',
+      windows: [{ id: 'weekly', label: 'Weekly usage', usedPercent: 23.4 }],
+    },
+  ]);
+  assert.match(unified, /<h2 class="card-title">Grok<\/h2>\s*<div class="card-badges"><span class="badge badge-plan">premium<\/span><\/div>/);
+  assert.equal((unified.match(/badge-plan/g) || []).length, 1);
+  assert.match(unified, /<h3 class="grok-entry-title">Grok Bot<\/h3>\s*<span class="win-pct level-ok">23\.4%<\/span>/);
+  assert.match(unified, /<h3 class="grok-entry-title">Grok Build<\/h3>\s*<span class="win-pct level-ok">23\.4%<\/span>/);
+  assert.doesNotMatch(unified, /<div class="win-header">/);
+
+  const split = webview.renderLimitsSection([
+    {
+      provider: 'grok', label: 'Grok', status: 'ok', plan: 'Free',
+      windows: [{ id: 'primary', label: 'Usage', usedPercent: 58 }],
+    },
+    {
+      provider: 'grok-bot', label: 'Grok Bot', status: 'ok', plan: 'SuperGrok',
+      windows: [{ id: 'weekly', label: 'Weekly usage', usedPercent: 15.38 }],
+    },
+  ]);
+  assert.doesNotMatch(split, /<h2 class="card-title">Grok<\/h2>\s*<div class="card-badges">/);
+  assert.match(split, /<h3 class="grok-entry-title">Grok Bot<\/h3>\s*<div class="card-badges"><span class="badge badge-plan">SuperGrok<\/span><\/div>/);
+  assert.match(split, /<h3 class="grok-entry-title">Grok Build<\/h3>\s*<div class="card-badges"><span class="badge badge-plan">Free<\/span><\/div>/);
 });
 
 test('Grok Build fallback fills the Build entry without replacing the Bot entry', () => {

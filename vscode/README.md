@@ -17,15 +17,9 @@ Zero npm dependencies, plain CommonJS, no build step.
 - **Independent refreshes**: Plan limits render as soon as they arrive; token log scanning runs separately and never delays limits. Duplicate concurrent refreshes of the same kind are skipped.
 - **State preservation**: The `<details>` open/closed state and last fetched data persist across refreshes and when hiding/re-showing the view.
 
-## Grok Bot on Windows
+## Grok Bot and Grok Build on Windows
 
-The Grok Bot card uses the optional Grok Bot desktop bridge. Open the Grok Bot desktop app in the same Windows session as VS Code. The extension runs `grokbot.exe usage --summary --json` and looks for the bridge at `%LOCALAPPDATA%\Programs\Grok Bot Bridge\grokbot.exe` or on `PATH`. Set `GROKBOT_CLI_PATH` to the full executable path to use a different installation.
-
-The **Refresh Agent Usage** command or the panel's refresh button may briefly bring Grok Bot to the foreground. Automatic refresh runs in the background.
-
-The **Grok** card keeps Grok Bot and Grok Build as separate entries. Grok Build calls the same signed-in Plan & Usage requests the desktop app uses: `GetCurrentPeriodUsage` and `GetPlanInfo`. That reading works while Grok Build is closed, as long as the desktop app is installed and signed in.
-
-When the bridge reports only the plan and weekly percentage, the Grok Bot entry shows those values and omits reset and limit details. A failed Grok Bot refresh can show the last reported weekly percentage as stale and hides the live meter. If the bridge is missing or there is no prior reading to show after a failed refresh, the Grok Bot entry shows unavailable or an error.
+The **Grok** card keeps Grok Bot and Grok Build as separate entries. Grok Bot calls the same signed-in weekly usage request the desktop app uses: `GetSandUsageStatus`. Grok Build calls the same signed-in Plan & Usage requests the desktop app uses: `GetCurrentPeriodUsage` and `GetPlanInfo`. Both readings work while those apps are closed, as long as each desktop app is installed and signed in. A shared plan still shows two meters.
 
 ## GitHub Copilot
 
@@ -86,7 +80,7 @@ One-line prompt to paste to another agent:
 
 ## Privacy
 
-- Grok Build usage decrypts the desktop access token in memory and calls the Plan & Usage Dashboard RPCs. The token is not stored or displayed.
+- Grok Bot and Grok Build usage decrypt the desktop access tokens in memory and call the signed-in Dashboard RPCs. The tokens are not stored or displayed.
 - Never reads, stores, or displays prompt/message text or emails.
 
 ## Install
