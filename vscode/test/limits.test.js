@@ -5,7 +5,6 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const childProcess = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
 
@@ -603,260 +602,152 @@ test('antigravity orders 5h bucket before weekly within each group while keeping
   );
 });
 
-test('grok handles ok response with partialFailure, stale reset, service error, and ENOENT', async (t) => {
+test('grok reads Grok Build Plan & Usage through the desktop dashboard requests', async (t) => {
   const { homeDir, tmpDir } = makeTempFixture(t);
-  const futureReset = '2026-12-24T12:00:00Z';
-
-  let seenCall = null;
+  const seen = [];
   const okSnap = await getGrokLimits({
     homeDir,
     tmpDir,
     now: FIXED_NOW_MS,
-    execFile: (file, args, opts, cb) => {
-      seenCall = { file, args, opts };
-      cb(
-        null,
-        JSON.stringify({
-          status: 'ok',
-          plan: 'SuperGrok',
-          usedPercent: 58.25,
-          resetsAt: futureReset,
-          partialFailure: 'Heavy quota unavailable',
-        }),
-        ''
-      );
+    readDesktopSession: async () => ({
+      accessToken: 'desktop-session',
+      backendUrl: 'https://api2.cursor.sh',
+    }),
+    postDashboard: async (_session, method) => {
+      seen.push(method);
+      if (method === 'GetCurrentPeriodUsage') {
+        return {
+          status: 200,
+          json: {
+            billingCycleEnd: '1799210873298',
+            planUsage: { totalPercentUsed: 22.535211267605632 },
+          },
+        };
+      }
+      return {
+        status: 200,
+        json: {
+          planInfo: {
+            planName: 'Premium',
+            includedUsagePeriod: 'INCLUDED_USAGE_PERIOD_WEEKLY',
+            includedUsageResetsAt: '1799210873298',
+          },
+        },
+      };
     },
   });
 
-  assert.equal(seenCall.file, path.join(homeDir, '.grok', 'bin', 'grok.exe'));
-  assert.deepEqual(seenCall.args, ['usage', '--json']);
-  assert.equal(seenCall.opts.windowsHide, true);
-  assert.ok(seenCall.opts.timeout > 0);
+  assert.deepEqual(seen.sort(), ['GetCurrentPeriodUsage', 'GetPlanInfo']);
   assert.equal(okSnap.status, 'ok');
-  assert.equal(okSnap.plan, 'SuperGrok');
-  assert.equal(okSnap.windows[0].usedPercent, 58.25);
-  assert.equal(okSnap.windows[0].resetAt, new Date(futureReset).toISOString());
+  assert.equal(okSnap.plan, 'Premium');
+  assert.equal(okSnap.windows[0].id, 'weekly');
+  assert.equal(okSnap.windows[0].usedPercent, 22.54);
+  assert.equal(okSnap.windows[0].resetAt, '2027-01-06T04:47:53.298Z');
   assert.equal(okSnap.windows[0].stale, false);
-  assert.equal(okSnap.windows[0].detail, 'Partial failure reported');
-  assert.ok(!okSnap.windows[0].detail.includes('Heavy quota unavailable'));
 
-  const staleSnap = await getGrokLimits({
+  const signedOut = await getGrokLimits({
     homeDir,
     tmpDir,
     now: FIXED_NOW_MS,
-    execFile: (_f, _a, _o, cb) =>
-      cb(
-        null,
-        JSON.stringify({
-          status: 'ok',
-          plan: 'SuperGrok',
-          usedPercent: 80,
-          resetsAt: '2026-12-20T00:00:00Z',
-        }),
-        ''
-      ),
+    readDesktopSession: async () => ({ error: 'signed_out' }),
   });
-  assert.equal(staleSnap.status, 'ok');
-  assert.equal(staleSnap.windows[0].usedPercent, 0);
-  assert.equal(staleSnap.windows[0].stale, true);
-
-  const nonOkSnap = await getGrokLimits({
-    homeDir,
-    tmpDir,
-    now: FIXED_NOW_MS,
-    execFile: (_f, _a, _o, cb) =>
-      cb(
-        null,
-        JSON.stringify({
-          status: 'degraded',
-          plan: 'SuperGrok',
-          partialFailure: 'Background service down',
-        }),
-        ''
-      ),
-  });
-  assert.equal(nonOkSnap.status, 'error');
-  assert.equal(nonOkSnap.error, 'Grok usage unavailable (partial failure)');
-  assert.ok(!nonOkSnap.error.includes('Background service down'));
-
-  const failSnap = await getGrokLimits({
-    homeDir,
-    tmpDir,
-    now: FIXED_NOW_MS,
-    execFile: (_f, _a, _o, cb) => cb(new Error('Service unreachable'), '', ''),
-  });
-  assert.equal(failSnap.status, 'error');
-  assert.equal(failSnap.error, 'Grok CLI failed');
-  assert.ok(!failSnap.error.includes('Service unreachable'));
+  assert.equal(signedOut.status, 'unavailable');
+  assert.equal(signedOut.error, 'Sign in to Grok Build to read usage');
 
   const missingSnap = await getGrokLimits({
     homeDir,
     tmpDir,
     now: FIXED_NOW_MS,
-    execFile: (_f, _a, _o, cb) => {
-      const err = new Error('spawn ENOENT');
-      err.code = 'ENOENT';
-      cb(err, '', '');
-    },
+    readDesktopSession: async () => ({ error: 'not_installed' }),
   });
-  assert.equal(missingSnap.status, 'error');
-  assert.equal(missingSnap.error, 'Grok CLI not found');
+  assert.equal(missingSnap.status, 'unavailable');
+  assert.equal(missingSnap.error, 'Grok Build is not installed');
 });
 
-test('Grok Bot reads its bridge, preserving date-only resets and optional usage details', async () => {
-  const resetAt = '2026-12-30T15:00:00Z';
-  const usage = {
-    plan: 'SuperGrok',
-    weeklyUsagePercent: 15.37939167022705,
-    weeklyLimit: null,
-    onDemandMonthlyLimit: 'None',
-    resetDate: 'Dec 30',
-    resetsIn: '7 days',
-    usagePeriod: 'Dec 23 – Dec 30',
-    resetAt: null,
-    tokens: null,
-  };
-  const opts = {
-    now: FIXED_NOW_MS,
-    execFile(file, args, options, cb) {
-      assert.equal(path.basename(file), 'grokbot.exe');
-      const timeout = opts.timeoutMs ?? 12000;
-      const expectedArgs = ['usage', '--json', '--summary', '--timeout', timeout === 12000 ? '10' : '1'];
-      if (opts.grokBotInteractive) expectedArgs.push('--activate');
-      assert.deepEqual(args, expectedArgs);
-      assert.equal(options.timeout, timeout);
-      assert.equal(options.windowsHide, true);
-      assert.equal(options.shell, undefined);
-      queueMicrotask(() => cb(null, JSON.stringify(usage), ''));
-    },
-  };
-  const snap = await getGrokBotLimits(opts);
-  assert.equal(snap.plan, 'SuperGrok');
-  assert.equal(snap.status, 'ok');
-  assert.deepEqual(snap.windows, [{
-    id: 'weekly',
-    label: 'Weekly usage',
-    usedPercent: 15.38,
-    resetText: 'on Dec 30 (in 7 days)',
-    resetAt: null,
-    stale: false,
-    detail: 'Dec 23 – Dec 30 · On-demand monthly limit: None',
-  }]);
-  Object.assign(usage, { resetAt, weeklyLimit: '200 messages', tokens: { inputTokens: 42 } });
-  const exact = await getGrokBotLimits(opts);
-  assert.equal(exact.windows[0].resetAt, '2026-12-30T15:00:00.000Z');
-  assert.match(exact.windows[0].detail, /Weekly limit: 200 messages/);
-  assert.match(exact.windows[0].detail, /Input tokens: 42/);
-  const expired = await getGrokBotLimits({ ...opts, now: resetAt });
-  assert.equal(expired.windows[0].stale, true);
-  assert.match(expired.windows[0].detail, /Last reported: 15.38% used/);
-
-  Object.assign(usage, {
-    weeklyUsagePercent: 0,
-    resetDate: null,
-    resetAt: null,
-    resetsIn: null,
-    weeklyLimit: null,
-    onDemandMonthlyLimit: null,
-    usagePeriod: null,
-    tokens: null,
-  });
-  opts.timeoutMs = 1800;
-  opts.grokBotInteractive = true;
-  const summary = await getGrokBotLimits(opts);
-  assert.equal(summary.status, 'ok');
-  assert.equal(summary.plan, 'SuperGrok');
-  assert.equal(summary.windows[0].usedPercent, 0);
-  assert.equal(summary.windows[0].resetText, null);
-  assert.equal(summary.windows[0].resetAt, null);
-  assert.equal(summary.windows[0].detail, null);
-});
-
-test('Grok Bot prefers live usage and keeps desktop fallback separate', {
-  skip: process.platform !== 'win32',
-}, async (t) => {
+test('Grok Bot reads GetSandUsageStatus through the desktop dashboard request', async (t) => {
   const { homeDir, tmpDir } = makeTempFixture(t);
-  const original = process.env.CODEX_HOME;
-  process.env.CODEX_HOME = homeDir;
-  t.after(() => {
-    if (original === undefined) delete process.env.CODEX_HOME;
-    else process.env.CODEX_HOME = original;
-  });
-  const script = path.join(homeDir, 'skills', 'agent-team', 'scripts', 'Read-GrokBuildVisibleUsage.ps1');
-  writeFile(script, '', FIXED_NOW_MS);
-  let primary = { plan: 'SuperGrok', weeklyUsagePercent: 24 };
-  const desktop = { installed: true, visible: true, plan: 'Premium Active', usedPercent: 0,
-    resetText: 'Weekly usage resets on Jan 7', error: null };
-  let desktopCalls = 0;
-  const options = { homeDir, tmpDir, now: FIXED_NOW_MS, execFile(file, args, opts, cb) {
-    if (file.endsWith('powershell.exe')) {
-      assert.equal(args.at(-1), script);
-      assert.equal(opts.timeout, 4000);
-      desktopCalls++;
-      cb(null, JSON.stringify(desktop), '');
-    } else {
-      cb(null, JSON.stringify(primary), '');
-    }
-  } };
-  assert.equal((await getGrokBotLimits(options)).windows[0].usedPercent, 24);
-  assert.equal(desktopCalls, 0);
-
-  primary.resetAt = '2026-12-20T12:00:00Z';
-  const stale = await getGrokBotLimits(options);
-  assert.equal(stale.windows[0].stale, true);
-  assert.equal(stale.plan, 'SuperGrok');
-  assert.deepEqual(stale.grokBuildFallback, {
-    plan: 'Premium Active', usedPercent: 0, resetText: 'Weekly usage resets on Jan 7',
+  const seen = [];
+  const okSnap = await getGrokBotLimits({
+    homeDir,
+    tmpDir,
+    now: FIXED_NOW_MS,
+    readDesktopSession: async () => ({
+      accessToken: 'bot-session',
+      backendUrl: 'https://api2.cursor.sh',
+    }),
+    postDashboard: async (_session, method) => {
+      seen.push(method);
+      return {
+        status: 200,
+        json: {
+          isUnified: true,
+          grokPlanLabel: 'Grok Bot Plan',
+          cursorPlanName: 'Premium',
+          usagePercent: 26.93391115926327,
+          nextResetTimestampUtc: '2027-01-06T04:47:53.298Z',
+        },
+      };
+    },
   });
 
-  primary = { weeklyUsagePercent: null };
-  desktop.resetText = null;
-  const missing = await getGrokBotLimits(options);
-  assert.deepEqual(missing.windows, []);
-  assert.equal(missing.grokBuildFallback.resetText, null);
-  desktop.visible = false;
-  assert.equal((await getGrokBotLimits(options)).grokBuildFallback, undefined);
-});
+  assert.deepEqual(seen, ['GetSandUsageStatus']);
+  assert.equal(okSnap.status, 'ok');
+  assert.equal(okSnap.plan, 'Premium');
+  assert.equal(okSnap.windows[0].id, 'weekly');
+  assert.equal(okSnap.windows[0].usedPercent, 26.93);
+  assert.equal(okSnap.windows[0].resetAt, '2027-01-06T04:47:53.298Z');
+  assert.equal(okSnap.windows[0].stale, false);
 
-test('Grok Bot retains the last reading as stale when its bridge times out', async (t) => {
-  let error = null;
-  t.mock.method(childProcess, 'execFile', (_file, _args, _opts, cb) => {
-    cb(error, '{"plan":"SuperGrok","weeklyUsagePercent":24,"resetDate":"Dec 30"}', '');
+  const splitPlan = await getGrokBotLimits({
+    homeDir,
+    tmpDir,
+    now: FIXED_NOW_MS,
+    readDesktopSession: async () => ({ accessToken: 'bot-session' }),
+    postDashboard: async () => ({
+      status: 200,
+      json: {
+        isUnified: false,
+        grokPlanLabel: 'SuperGrok',
+        cursorPlanName: 'Premium',
+        usagePercent: 0,
+      },
+    }),
   });
-  assert.equal((await getGrokBotLimits({ now: FIXED_NOW_MS })).status, 'ok');
+  assert.equal(splitPlan.status, 'ok');
+  assert.equal(splitPlan.plan, 'SuperGrok');
+  assert.equal(splitPlan.windows[0].usedPercent, 0);
 
-  error = Object.assign(new Error('terminated'), { killed: true });
-  const stale = await getGrokBotLimits({ now: FIXED_NOW_MS + 30000 });
-  assert.equal(stale.plan, 'SuperGrok');
-  assert.equal(stale.status, 'unavailable');
-  assert.equal(stale.sourceAgeSec, 30);
-  assert.equal(stale.error, 'Command timed out');
-  assert.deepEqual(stale.windows, [{
-    id: 'weekly',
-    label: 'Weekly usage',
-    usedPercent: 0,
-    resetText: null,
-    resetAt: null,
-    stale: true,
-    detail: 'Last reported: 24% used',
-  }]);
-
-  error = Object.assign(new Error('not installed'), { code: 'ENOENT' });
-  assert.deepEqual((await getGrokBotLimits()).windows, []);
-});
-
-test('Grok Bot reports unavailable and invalid results without fabricated usage', async () => {
-  const invalidJson = await getGrokBotLimits({
-    execFile: (_f, _a, _o, cb) => cb(null, 'unexpected output', ''),
+  const signedOut = await getGrokBotLimits({
+    homeDir,
+    tmpDir,
+    now: FIXED_NOW_MS,
+    readDesktopSession: async () => ({ error: 'signed_out' }),
   });
-  assert.equal(invalidJson.status, 'error');
-  assert.equal(invalidJson.error, 'Invalid JSON from Grok Bot bridge');
-  const unavailable = await getGrokBotLimits({
-    execFile: (_f, _a, _o, cb) => cb(null, '{"plan":"SuperGrok","weeklyUsagePercent":null}', ''),
+  assert.equal(signedOut.status, 'unavailable');
+  assert.equal(signedOut.error, 'Sign in to Grok Bot to read usage');
+
+  const missingSnap = await getGrokBotLimits({
+    homeDir,
+    tmpDir,
+    now: FIXED_NOW_MS,
+    readDesktopSession: async () => ({ error: 'not_installed' }),
   });
-  assert.equal(unavailable.status, 'unavailable');
-  assert.equal(unavailable.plan, 'SuperGrok');
-  assert.deepEqual(unavailable.windows, []);
+  assert.equal(missingSnap.status, 'unavailable');
+  assert.equal(missingSnap.error, 'Grok Bot is not installed');
+
+  const pooled = await getGrokBotLimits({
+    homeDir,
+    tmpDir,
+    now: FIXED_NOW_MS,
+    readDesktopSession: async () => ({ accessToken: 'bot-session' }),
+    postDashboard: async () => ({
+      status: 200,
+      json: { usesPooledEnterpriseAllowance: true, usagePercent: 12 },
+    }),
+  });
+  assert.equal(pooled.status, 'unavailable');
+  assert.equal(pooled.error, 'Grok Bot usage request failed');
+  assert.deepEqual(pooled.windows, []);
 });
 
 test('Copilot maps shared reader quotas, preserving exhaustion, unlimited, and unknown values', async (t) => {
@@ -938,10 +829,6 @@ test('getAllLimits returns providers in order and isolates failures', async (t) 
   );
 
   const execFile = (file, _args, _opts, cb) => {
-    if (file.endsWith('grokbot.exe')) {
-      cb(Object.assign(new Error('not installed'), { code: 'ENOENT' }), '', '');
-      return;
-    }
     if (file.endsWith('claude.exe')) {
       throw new Error('Unexpected sync throw');
     }
@@ -966,11 +853,11 @@ test('getAllLimits returns providers in order and isolates failures', async (t) 
   assert.equal(results[1].status, 'ok');
   assert.equal(results[1].windows[0].usedPercent, 20);
   assert.equal(results[2].status, 'unavailable');
-  assert.equal(results[3].status, 'ok');
-  assert.equal(results[3].windows[0].usedPercent, 12);
+  assert.equal(results[3].status, 'unavailable');
+  assert.equal(results[3].error, 'Grok Build is not installed');
   assert.equal(results[4].status, 'unavailable');
   assert.deepEqual(results[4].windows, []);
-  assert.equal(results[4].error, 'Grok Bot bridge not found');
+  assert.equal(results[4].error, 'Grok Bot is not installed');
 });
 
 test('provider errors never leak stderr, err.message, emails, or Grok free-form text', async (t) => {
@@ -1014,24 +901,37 @@ test('provider errors never leak stderr, err.message, emails, or Grok free-form 
     homeDir,
     tmpDir,
     now: FIXED_NOW_MS,
-    execFile: (_f, _a, _o, cb) =>
-      cb(
-        null,
-        JSON.stringify({
-          status: 'error',
-          error: 'token invalid for bob@example.com',
-          message: 'internal detail',
-          partialFailure: { message: 'alice@example.com failed' },
-        }),
-        ''
-      ),
+    readDesktopSession: async () => ({
+      accessToken: 'desktop-session',
+      backendUrl: 'https://api2.cursor.sh',
+    }),
+    postDashboard: async () => {
+      throw new Error('token invalid for bob@example.com');
+    },
   });
-  assert.equal(grokSnap.status, 'error');
-  assert.equal(grokSnap.error, 'Grok usage unavailable (partial failure)');
+  assert.equal(grokSnap.status, 'unavailable');
+  assert.equal(grokSnap.error, 'Grok Build usage request failed');
   const grokSerialized = JSON.stringify(grokSnap);
   assert.ok(!grokSerialized.includes('bob@example.com'));
-  assert.ok(!grokSerialized.includes('alice@example.com'));
-  assert.ok(!grokSerialized.includes('internal detail'));
+  assert.ok(!grokSerialized.includes('desktop-session'));
+
+  const grokBotSnap = await getGrokBotLimits({
+    homeDir,
+    tmpDir,
+    now: FIXED_NOW_MS,
+    readDesktopSession: async () => ({
+      accessToken: 'bot-session',
+      backendUrl: 'https://api2.cursor.sh',
+    }),
+    postDashboard: async () => {
+      throw new Error('token invalid for bob@example.com');
+    },
+  });
+  assert.equal(grokBotSnap.status, 'unavailable');
+  assert.equal(grokBotSnap.error, 'Grok Bot usage request failed');
+  const grokBotSerialized = JSON.stringify(grokBotSnap);
+  assert.ok(!grokBotSerialized.includes('bob@example.com'));
+  assert.ok(!grokBotSerialized.includes('bot-session'));
 });
 
 test('codex requires finite numeric used_percent and skips symlinked/junctioned rollout dirs', async (t) => {

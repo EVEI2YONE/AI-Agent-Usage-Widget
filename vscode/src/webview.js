@@ -192,7 +192,9 @@ function formatStatusBarTooltip(limits, lastUpdated) {
       if (!snap) {
         continue;
       }
-      const name = snap.label || SHORT_LABELS[snap.provider] || snap.provider || 'Unknown';
+      const name = snap.provider === 'grok'
+        ? 'Grok Build'
+        : (snap.label || SHORT_LABELS[snap.provider] || snap.provider || 'Unknown');
       if (snap.status !== 'ok') {
         const reason = snap.error || snap.status || 'unavailable';
         lines.push(`${name}: ${reason}`);
@@ -221,16 +223,27 @@ function formatStatusBarTooltip(limits, lastUpdated) {
   return lines.join('\n');
 }
 
-function renderWindowRow(win, hideStaleMeter = false) {
+function windowShowsMeter(win, hideStaleMeter = false) {
+  return win?.usedPercent !== null && !(hideStaleMeter && win && win.stale);
+}
+
+function renderWindowPercent(win) {
   const pct = getWindowUsedPercent(win);
-  const pctText = formatPercent(pct);
+  return `<span class="win-pct level-${escapeHtml(getBarLevel(pct))}">${escapeHtml(formatPercent(pct))}</span>`;
+}
+
+function renderWindowRow(win, hideStaleMeter = false, hideLabel = false, hideHeader = false) {
+  const pct = getWindowUsedPercent(win);
   const pctAttr = String(Math.round(pct * 100) / 100);
   const level = getBarLevel(pct);
   const reset = formatReset(win);
   const label = win && (win.label || win.id) ? String(win.label || win.id) : 'Window';
   const detail = win && typeof win.detail === 'string' && win.detail.trim() ? win.detail.trim() : null;
   const staleBadge = win && win.stale ? '<span class="badge badge-stale">Stale</span>' : '';
-  const showMeter = win?.usedPercent !== null && !(hideStaleMeter && win && win.stale);
+  const showMeter = windowShowsMeter(win, hideStaleMeter);
+  const labelHtml = hideLabel
+    ? (staleBadge ? `    <span class="win-label">${staleBadge}</span>` : '')
+    : `    <span class="win-label">${escapeHtml(label)}${staleBadge}</span>`;
 
   const metaParts = [];
   if (detail) {
@@ -245,10 +258,10 @@ function renderWindowRow(win, hideStaleMeter = false) {
 
   return [
     '<div class="limit-window">',
-    '  <div class="win-header">',
-    `    <span class="win-label">${escapeHtml(label)}${staleBadge}</span>`,
-    showMeter ? `    <span class="win-pct level-${escapeHtml(level)}">${escapeHtml(pctText)}</span>` : '',
-    '  </div>',
+    hideHeader ? '' : '  <div class="win-header">',
+    hideHeader ? '' : labelHtml,
+    hideHeader || !showMeter ? '' : `    ${renderWindowPercent(win)}`,
+    hideHeader ? '' : '  </div>',
     showMeter ? `  <div class="bar-track" role="progressbar" aria-label="${escapeHtml(label)}" aria-valuenow="${escapeHtml(pctAttr)}" aria-valuemin="0" aria-valuemax="100">
     <div class="bar-fill bar-${escapeHtml(level)}" data-percent="${escapeHtml(pctAttr)}"></div>
   </div>` : '',
@@ -259,36 +272,29 @@ function renderWindowRow(win, hideStaleMeter = false) {
     .join('\n');
 }
 
-function renderProviderCard(snap) {
-  if (snap?.provider === 'grok-bot') {
-    const { grokBuildFallback: fallback } = snap;
-    snap = { ...snap, label: 'Grok Bot/Build' };
-    if (fallback && (snap.status !== 'ok' || !snap.windows?.some((win) => !win.stale))) {
-      snap = {
-        ...snap,
-        status: 'ok',
-        plan: fallback.plan,
-        sourceAgeSec: null,
-        error: null,
-        windows: [{
-          label: 'Weekly usage',
-          usedPercent: fallback.usedPercent,
-          detail: fallback.resetText,
-        }],
-      };
-    }
-  }
-  const label = snap && (snap.label || SHORT_LABELS[snap.provider] || snap.provider)
-    ? String(snap.label || SHORT_LABELS[snap.provider] || snap.provider)
-    : 'Provider';
-  const plan = snap && typeof snap.plan === 'string' && snap.plan.trim() ? snap.plan.trim() : null;
-  const status = snap && snap.status ? String(snap.status) : 'unavailable';
-  const age = snap ? formatAge(snap.sourceAgeSec) : null;
-  const windows = snap && Array.isArray(snap.windows) ? snap.windows : [];
-  const hasStaleWindow = windows.some((w) => w && w.stale);
+function snapshotStatus(snap) {
+  return snap && snap.status ? String(snap.status) : 'unavailable';
+}
 
+function snapshotPlan(snap) {
+  return snap && typeof snap.plan === 'string' && snap.plan.trim() ? snap.plan.trim() : null;
+}
+
+function snapshotWindows(snap) {
+  return snap && Array.isArray(snap.windows) ? snap.windows : [];
+}
+
+function hasFreshWindow(snap) {
+  return snapshotStatus(snap) === 'ok' && snapshotWindows(snap).some((win) => win && !win.stale);
+}
+
+function renderStatusBadges(snap, omitPlan = false) {
+  const status = snapshotStatus(snap);
+  const plan = snapshotPlan(snap);
+  const age = snap ? formatAge(snap.sourceAgeSec) : null;
+  const hasStaleWindow = snapshotWindows(snap).some((win) => win && win.stale);
   const badges = [];
-  if (plan) {
+  if (plan && !omitPlan) {
     badges.push(`<span class="badge badge-plan">${escapeHtml(plan)}</span>`);
   }
   if (age) {
@@ -300,10 +306,15 @@ function renderProviderCard(snap) {
   if (status !== 'ok') {
     badges.push(`<span class="badge badge-status status-${escapeHtml(status)}">${escapeHtml(status)}</span>`);
   }
+  return badges;
+}
 
+function renderProviderBody(snap, hideStaleMeter = false, hideLabel = false, hideHeader = false) {
+  const status = snapshotStatus(snap);
+  const windows = snapshotWindows(snap);
   const bodyParts = [];
   if (windows.length > 0) {
-    bodyParts.push(windows.map((win) => renderWindowRow(win, snap.provider === 'grok-bot')).join('\n'));
+    bodyParts.push(windows.map((win) => renderWindowRow(win, hideStaleMeter, hideLabel, hideHeader)).join('\n'));
   } else if (status === 'ok') {
     bodyParts.push('<div class="muted small">No active limit windows.</div>');
   }
@@ -313,6 +324,16 @@ function renderProviderCard(snap) {
   } else if (status !== 'ok') {
     bodyParts.push(`<div class="provider-error">${escapeHtml(status === 'unavailable' ? 'Unavailable' : 'Error loading limits')}</div>`);
   }
+  return bodyParts;
+}
+
+function renderProviderCard(snap) {
+  const label = snap && (snap.label || SHORT_LABELS[snap.provider] || snap.provider)
+    ? String(snap.label || SHORT_LABELS[snap.provider] || snap.provider)
+    : 'Provider';
+  const status = snapshotStatus(snap);
+  const badges = renderStatusBadges(snap);
+  const bodyParts = renderProviderBody(snap);
 
   return [
     `<article class="card status-${escapeHtml(status)}" data-provider="${escapeHtml(snap && snap.provider ? snap.provider : '')}">`,
@@ -327,12 +348,161 @@ function renderProviderCard(snap) {
     .join('\n');
 }
 
+function resolveGrokBuildSnapshot(buildSnap, botSnap) {
+  if (hasFreshWindow(buildSnap)) {
+    return { ...buildSnap, label: 'Grok Build' };
+  }
+  const fallback = botSnap && botSnap.grokBuildFallback;
+  if (fallback) {
+    return {
+      provider: 'grok',
+      label: 'Grok Build',
+      status: 'ok',
+      plan: fallback.plan || null,
+      sourceAgeSec: null,
+      windows: [{
+        id: 'weekly',
+        label: 'Weekly usage',
+        usedPercent: fallback.usedPercent,
+        detail: fallback.resetText || null,
+      }],
+      error: null,
+    };
+  }
+  if (buildSnap) {
+    return { ...buildSnap, label: 'Grok Build' };
+  }
+  return {
+    provider: 'grok',
+    label: 'Grok Build',
+    status: 'unavailable',
+    windows: [],
+    error: 'Grok Build usage unavailable',
+  };
+}
+
+function resolveGrokBotSnapshot(botSnap) {
+  if (botSnap) {
+    return { ...botSnap, label: 'Grok Bot' };
+  }
+  return {
+    provider: 'grok-bot',
+    label: 'Grok Bot',
+    status: 'unavailable',
+    windows: [],
+    error: 'Grok Bot usage unavailable',
+  };
+}
+
+function grokCardPlan(bot, build) {
+  const botPlan = snapshotPlan(bot);
+  const buildPlan = snapshotPlan(build);
+  if (botPlan && buildPlan && botPlan.toLowerCase() !== buildPlan.toLowerCase()) {
+    return null;
+  }
+  return botPlan || buildPlan;
+}
+
+function grokEntryPercentWindow(snap, hideStaleMeter = false) {
+  const windows = snapshotWindows(snap);
+  if (windows.length !== 1 || !windowShowsMeter(windows[0], hideStaleMeter)) {
+    return null;
+  }
+  return windows[0];
+}
+
+function grokMetersSynced(bot, build) {
+  if (snapshotStatus(bot) !== 'ok' || snapshotStatus(build) !== 'ok') {
+    return false;
+  }
+  const botWin = grokEntryPercentWindow(bot, true);
+  const buildWin = grokEntryPercentWindow(build, false);
+  if (!botWin || !buildWin) {
+    return false;
+  }
+  if (formatPercent(getWindowUsedPercent(botWin)) !== formatPercent(getWindowUsedPercent(buildWin))) {
+    return false;
+  }
+  const botPlan = snapshotPlan(bot);
+  const buildPlan = snapshotPlan(build);
+  if (botPlan && buildPlan && botPlan.toLowerCase() !== buildPlan.toLowerCase()) {
+    return false;
+  }
+  const botReset = formatReset(botWin);
+  const buildReset = formatReset(buildWin);
+  return (botReset.iso || '') === (buildReset.iso || '')
+    && (botReset.text || '') === (buildReset.text || '');
+}
+
+function renderGrokEntry(title, snap, hideStaleMeter = false, omitPlan = false) {
+  const status = snapshotStatus(snap);
+  const badges = renderStatusBadges(snap, omitPlan);
+  const percentWindow = grokEntryPercentWindow(snap, hideStaleMeter);
+  const bodyParts = renderProviderBody(snap, hideStaleMeter, true, Boolean(percentWindow));
+  return [
+    `<section class="grok-entry status-${escapeHtml(status)}" data-provider="${escapeHtml(snap && snap.provider ? snap.provider : '')}">`,
+    '  <div class="grok-entry-header">',
+    `    <h3 class="grok-entry-title">${escapeHtml(title)}</h3>`,
+    badges.length > 0 ? `    <div class="card-badges">${badges.join('')}</div>` : '',
+    percentWindow ? `    ${renderWindowPercent(percentWindow)}` : '',
+    '  </div>',
+    `  <div class="grok-entry-body">${bodyParts.join('\n')}</div>`,
+    '</section>',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+function renderGrokCard(botSnap, buildSnap) {
+  const bot = resolveGrokBotSnapshot(botSnap);
+  const build = resolveGrokBuildSnapshot(buildSnap, botSnap);
+  const botOk = snapshotStatus(bot) === 'ok';
+  const buildOk = snapshotStatus(build) === 'ok';
+  const status = botOk || buildOk
+    ? 'ok'
+    : (snapshotStatus(bot) === 'error' || snapshotStatus(build) === 'error' ? 'error' : 'unavailable');
+  const cardPlan = grokCardPlan(bot, build);
+  const omitPlan = Boolean(cardPlan);
+  const synced = grokMetersSynced(bot, build);
+
+  return [
+    `<article class="card status-${escapeHtml(status)}" data-provider="grok">`,
+    '  <div class="card-header">',
+    '    <h2 class="card-title">Grok</h2>',
+    cardPlan ? `    <div class="card-badges"><span class="badge badge-plan">${escapeHtml(cardPlan)}</span></div>` : '',
+    '  </div>',
+    '  <div class="card-body">',
+    synced
+      ? renderGrokEntry('Grok Bot + Build', bot, true, omitPlan)
+      : `${renderGrokEntry('Grok Bot', bot, true, omitPlan)}\n${renderGrokEntry('Grok Build', build, false, omitPlan)}`,
+    '  </div>',
+    '</article>',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
 function renderLimitsSection(limits, options = {}) {
   const isLoading = Boolean(options.loading);
   if (!Array.isArray(limits) || limits.length === 0) {
     return `<div class="empty-state">${escapeHtml(isLoading ? 'Loading plan limits\u2026' : 'No plan limit data yet.')}</div>`;
   }
-  return limits.map(renderProviderCard).join('\n');
+
+  const grokSnap = limits.find((item) => item && item.provider === 'grok') || null;
+  const botSnap = limits.find((item) => item && item.provider === 'grok-bot') || null;
+  const parts = [];
+  let grokRendered = false;
+  for (const snap of limits) {
+    if (snap && (snap.provider === 'grok' || snap.provider === 'grok-bot')) {
+      if (!grokRendered) {
+        parts.push(renderGrokCard(botSnap, grokSnap));
+        grokRendered = true;
+      }
+      continue;
+    }
+    parts.push(renderProviderCard(snap));
+  }
+  return parts.join('\n');
 }
 
 function formatTotalCostCell(totals) {
@@ -625,6 +795,36 @@ body {
   flex-direction: column;
   gap: 8px;
 }
+.grok-entry {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.grok-entry + .grok-entry {
+  padding-top: 8px;
+  border-top: 1px solid var(--vscode-widget-border, var(--vscode-panel-border, rgba(128, 128, 128, 0.28)));
+}
+.grok-entry-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+}
+.grok-entry-header .win-pct {
+  margin-left: auto;
+}
+.grok-entry-title {
+  margin: 0;
+  font-size: 0.95em;
+  font-weight: 600;
+  color: var(--vscode-foreground);
+}
+.grok-entry-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
 .limit-window {
   display: flex;
   flex-direction: column;
@@ -643,6 +843,7 @@ body {
 }
 .win-pct {
   flex-shrink: 0;
+  margin-left: auto;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
