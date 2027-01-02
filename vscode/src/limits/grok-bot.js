@@ -1,6 +1,7 @@
 'use strict';
 
 const path = require('node:path');
+const fs = require('node:fs/promises');
 const {
   normalizeOptions,
   clampPercent,
@@ -81,7 +82,7 @@ function makeUsageWindow(usage, nowMs) {
   });
 }
 
-async function getLimits(options) {
+async function readPrimaryLimits(options) {
   const opts = normalizeOptions(options);
   const base = { provider: PROVIDER, label: LABEL, fetchedAt: opts.fetchedAt };
   const useCache = !options?.execFile;
@@ -144,6 +145,37 @@ async function getLimits(options) {
   });
   if (useCache) lastGood = snapshot;
   return snapshot;
+}
+
+async function readDesktopFallback(opts) {
+  if (process.platform !== 'win32' || !process.env.SystemRoot) return null;
+  const codexHome = process.env.CODEX_HOME || path.join(opts.homeDir, '.codex');
+  const script = path.resolve(codexHome, 'skills', 'agent-team', 'scripts', 'Read-GrokBuildVisibleUsage.ps1');
+  const powershell = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  try {
+    await fs.access(script);
+    const { stdout } = await runExecFile(opts.execFile, powershell,
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script],
+      { cwd: opts.tmpDir, timeout: Math.min(opts.timeoutMs, 4000) });
+    const data = JSON.parse(stdout);
+    const percent = data?.usedPercent;
+    if (data?.installed !== true || data.visible !== true || data.error
+        || !Number.isFinite(percent) || percent < 0 || percent > 100) return null;
+    return {
+      plan: sanitizeSingleLine(data.plan) || null,
+      usedPercent: clampPercent(percent),
+      resetText: sanitizeSingleLine(data.resetText) || null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function getLimits(options) {
+  const primary = await readPrimaryLimits(options);
+  if (primary.status === 'ok' && primary.windows.some((win) => !win.stale)) return primary;
+  const fallback = await readDesktopFallback(normalizeOptions(options));
+  return fallback ? { ...primary, grokBuildFallback: fallback } : primary;
 }
 
 module.exports = { getLimits };
