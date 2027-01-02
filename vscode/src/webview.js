@@ -157,7 +157,7 @@ function formatStatusBarText(limits) {
   }
   const byProvider = new Map();
   for (const item of limits) {
-    if (item && item.provider && item.provider !== 'grok-bot') {
+    if (item && item.provider && item.provider !== 'grok-bot' && item.provider !== 'copilot') {
       byProvider.set(item.provider, item);
     }
   }
@@ -202,6 +202,7 @@ function formatStatusBarTooltip(limits, lastUpdated) {
       const winSummary = Array.isArray(snap.windows) && snap.windows.length > 0
         ? snap.windows
             .map((w) => {
+              if (w.usedPercent === null) return `${w.label || w.id} (${w.detail || (w.stale ? 'stale' : 'unknown')})`;
               const pct = formatPercent(getWindowUsedPercent(w));
               return `${w.label || w.id} ${pct}${w.stale ? ' (stale)' : ''}`;
             })
@@ -229,7 +230,7 @@ function renderWindowRow(win, hideStaleMeter = false) {
   const label = win && (win.label || win.id) ? String(win.label || win.id) : 'Window';
   const detail = win && typeof win.detail === 'string' && win.detail.trim() ? win.detail.trim() : null;
   const staleBadge = win && win.stale ? '<span class="badge badge-stale">Stale</span>' : '';
-  const showMeter = !(hideStaleMeter && win && win.stale);
+  const showMeter = win?.usedPercent !== null && !(hideStaleMeter && win && win.stale);
 
   const metaParts = [];
   if (detail) {
