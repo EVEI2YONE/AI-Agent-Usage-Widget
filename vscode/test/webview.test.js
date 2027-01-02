@@ -31,6 +31,24 @@ test('Grok Bot renders date-only resets and hides the meter when displaying last
   assert.doesNotMatch(stale, /role="progressbar"/);
 });
 
+test('Copilot renders known quotas and preserves unlimited and unknown without meters', () => {
+  const copilot = { provider: 'copilot', label: 'GitHub Copilot', status: 'ok', windows: [
+    { label: 'Chat', usedPercent: 2.1 },
+    { label: 'Completions', usedPercent: null, detail: 'Unlimited' },
+    { label: 'Premium interactions', usedPercent: null, detail: 'Usage unavailable' },
+    { label: 'Weekly', usedPercent: null, stale: true },
+  ] };
+  const html = webview.renderLimitsSection([copilot]);
+  assert.match(html, /GitHub Copilot/);
+  assert.match(html, /aria-label="Chat" aria-valuenow="2.1"/);
+  assert.match(html, /Unlimited/);
+  assert.match(html, /Usage unavailable/);
+  assert.match(html, /Weekly<span class="badge badge-stale">Stale/);
+  assert.equal((html.match(/role="progressbar"/g) || []).length, 1);
+  assert.doesNotMatch(webview.formatStatusBarTooltip([copilot]), /Completions 0%/);
+  assert.match(webview.formatStatusBarTooltip([copilot]), /Weekly \(stale\)/);
+});
+
 function sampleLimits() {
   return [
     {

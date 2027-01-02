@@ -14,6 +14,7 @@ const { getLimits: getCodexLimits } = require('../src/limits/codex');
 const { getLimits: getAntigravityLimits } = require('../src/limits/antigravity');
 const { getLimits: getGrokLimits } = require('../src/limits/grok');
 const { getLimits: getGrokBotLimits } = require('../src/limits/grok-bot');
+const { getLimits: getCopilotLimits } = require('../src/limits/copilot');
 const { getAllLimits } = require('../src/limits');
 
 const FIXED_NOW_ISO = '2026-12-23T15:00:00.000Z';
@@ -812,6 +813,55 @@ test('Grok Bot reports unavailable and invalid results without fabricated usage'
   assert.deepEqual(unavailable.windows, []);
 });
 
+test('Copilot maps shared reader quotas, preserving exhaustion, unlimited, and unknown values', async (t) => {
+  const { homeDir, tmpDir } = makeTempFixture(t);
+  const savedCodexHome = process.env.CODEX_HOME;
+  delete process.env.CODEX_HOME;
+  t.after(() => {
+    if (savedCodexHome !== undefined) process.env.CODEX_HOME = savedCodexHome;
+  });
+  const reader = path.join(homeDir, '.codex', 'skills', 'agent-team', 'scripts', 'copilot-usage', 'read.mjs');
+  const snapMissing = await getCopilotLimits({ homeDir, tmpDir });
+  assert.equal(snapMissing.status, 'unavailable');
+  writeFile(reader, '', FIXED_NOW_MS);
+  const options = {
+    homeDir, tmpDir, now: FIXED_NOW_MS,
+    execFile(_file, args, opts, cb) {
+      assert.deepEqual(args, [reader]);
+      assert.equal(opts.timeout, 16000);
+      assert.equal(opts.shell, undefined);
+      cb(null, JSON.stringify({
+        agent: 'copilot', available: true,
+        windows: [
+          { id: 'quota:chat', sourceId: 'chat', remainingPercent: 97.9 },
+          { id: 'quota:completions', sourceId: 'completions', remainingPercent: 100 },
+          { id: 'quota:premium_interactions', sourceId: 'premium_interactions', remainingPercent: 0 },
+          { id: 'weekly', unlimited: true, remainingPercent: 100 },
+          { id: 'monthly', remainingPercent: null },
+        ],
+      }), '');
+    },
+  };
+  const snap = await getCopilotLimits(options);
+  assert.equal(snap.status, 'ok');
+  assert.equal(snap.plan, null);
+  assert.deepEqual(snap.windows.map(({ id, label, usedPercent, resetAt, detail }) =>
+    [id, label, usedPercent, resetAt, detail]), [
+    ['quota:chat', 'Chat', 2.1, null, null],
+    ['quota:completions', 'Completions', 0, null, null],
+    ['quota:premium_interactions', 'Premium interactions', 100, null, null],
+    ['weekly', 'Weekly', null, null, 'Unlimited'],
+    ['monthly', 'Monthly', null, null, 'Usage unavailable'],
+  ]);
+  const denied = await getCopilotLimits({
+    ...options,
+    execFile: (_file, _args, _opts, cb) => cb(null,
+      '{"agent":"copilot","available":false,"reason":"quota_access_denied","windows":[]}', ''),
+  });
+  assert.equal(denied.status, 'unavailable');
+  assert.equal(denied.error, 'Copilot quota access was denied');
+});
+
 test('getAllLimits returns providers in order and isolates failures', async (t) => {
   const { homeDir, tmpDir } = makeTempFixture(t);
 
@@ -862,7 +912,7 @@ test('getAllLimits returns providers in order and isolates failures', async (t) 
 
   assert.deepEqual(
     results.map((r) => r.provider),
-    ['claude', 'codex', 'antigravity', 'grok', 'grok-bot']
+    ['claude', 'codex', 'antigravity', 'grok', 'grok-bot', 'copilot']
   );
   assert.equal(results[0].status, 'error');
   assert.equal(results[0].error, 'Claude Code CLI failed');

@@ -25,6 +25,10 @@ The **Refresh Agent Usage** command or the panel's refresh button may briefly br
 
 When the bridge reports only the plan and weekly percentage, the card shows those values and omits reset and limit details. A failed refresh can show the last reported weekly percentage as stale and hides the live meter. If the bridge is missing or there is no prior reading to show after a failed refresh, the card shows unavailable or an error.
 
+## GitHub Copilot
+
+The card uses the optional read-only quota observer from the shared `agent-team` skill, at `skills/agent-team/scripts/copilot-usage/read.mjs` inside `CODEX_HOME` (default `~/.codex`). It needs the observer's installed dependencies, a supported Node.js runtime (20.19.x or newer 20.x, or 22.12 and later), and an existing authenticated Copilot session. The card shows percentage used for reported quotas and labels unknown and unlimited quotas separately.
+
 ## Commands & Settings
 
 - `Agent Usage: Refresh Agent Usage` (`agentUsageWidget.refresh`) — refreshes limits and token usage immediately.
