@@ -411,6 +411,29 @@ function grokEntryPercentWindow(snap, hideStaleMeter = false) {
   return windows[0];
 }
 
+function grokMetersSynced(bot, build) {
+  if (snapshotStatus(bot) !== 'ok' || snapshotStatus(build) !== 'ok') {
+    return false;
+  }
+  const botWin = grokEntryPercentWindow(bot, true);
+  const buildWin = grokEntryPercentWindow(build, false);
+  if (!botWin || !buildWin) {
+    return false;
+  }
+  if (formatPercent(getWindowUsedPercent(botWin)) !== formatPercent(getWindowUsedPercent(buildWin))) {
+    return false;
+  }
+  const botPlan = snapshotPlan(bot);
+  const buildPlan = snapshotPlan(build);
+  if (botPlan && buildPlan && botPlan.toLowerCase() !== buildPlan.toLowerCase()) {
+    return false;
+  }
+  const botReset = formatReset(botWin);
+  const buildReset = formatReset(buildWin);
+  return (botReset.iso || '') === (buildReset.iso || '')
+    && (botReset.text || '') === (buildReset.text || '');
+}
+
 function renderGrokEntry(title, snap, hideStaleMeter = false, omitPlan = false) {
   const status = snapshotStatus(snap);
   const badges = renderStatusBadges(snap, omitPlan);
@@ -440,6 +463,7 @@ function renderGrokCard(botSnap, buildSnap) {
     : (snapshotStatus(bot) === 'error' || snapshotStatus(build) === 'error' ? 'error' : 'unavailable');
   const cardPlan = grokCardPlan(bot, build);
   const omitPlan = Boolean(cardPlan);
+  const synced = grokMetersSynced(bot, build);
 
   return [
     `<article class="card status-${escapeHtml(status)}" data-provider="grok">`,
@@ -448,8 +472,9 @@ function renderGrokCard(botSnap, buildSnap) {
     cardPlan ? `    <div class="card-badges"><span class="badge badge-plan">${escapeHtml(cardPlan)}</span></div>` : '',
     '  </div>',
     '  <div class="card-body">',
-    renderGrokEntry('Grok Bot', bot, true, omitPlan),
-    renderGrokEntry('Grok Build', build, false, omitPlan),
+    synced
+      ? renderGrokEntry('Grok Bot + Build', bot, true, omitPlan)
+      : `${renderGrokEntry('Grok Bot', bot, true, omitPlan)}\n${renderGrokEntry('Grok Build', build, false, omitPlan)}`,
     '  </div>',
     '</article>',
   ]

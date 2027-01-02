@@ -19,7 +19,7 @@ Zero npm dependencies, plain CommonJS, no build step.
 
 ## Grok Bot and Grok Build on Windows
 
-The **Grok** card keeps Grok Bot and Grok Build as separate entries. Grok Bot calls the same signed-in weekly usage request the desktop app uses: `GetSandUsageStatus`. Grok Build calls the same signed-in Plan & Usage requests the desktop app uses: `GetCurrentPeriodUsage` and `GetPlanInfo`. Both readings work while those apps are closed, as long as each desktop app is installed and signed in. A shared plan still shows two meters.
+The **Grok** card keeps Grok Bot and Grok Build as separate entries. Grok Bot calls the same signed-in weekly usage request the desktop app uses: `GetSandUsageStatus`. Grok Build calls the same signed-in Plan & Usage requests the desktop app uses: `GetCurrentPeriodUsage` and `GetPlanInfo`. Both readings work while those apps are closed, as long as each desktop app is installed and signed in. A shared plan still reads two meters. When both meters show the same plan, displayed percent, and reset, the card shows one **Grok Bot + Build** entry.
 
 ## GitHub Copilot
 
