@@ -56,6 +56,8 @@ function activate(context) {
   let limitsUpdatedAt = null;
   let tokensUpdatedAt = null;
   let limitsInFlight = false;
+  let manualLimitsPending = false;
+  let manualLimitsInFlight = false;
   let tokensInFlight = false;
   let tokensOpen = false;
   let timer = null;
@@ -124,15 +126,22 @@ function activate(context) {
     });
   }
 
-  async function refreshLimits() {
-    if (disposed || limitsInFlight) {
+  async function refreshLimits(interactive = false) {
+    if (disposed) {
+      return;
+    }
+    if (limitsInFlight) {
+      if (interactive && !manualLimitsInFlight) {
+        manualLimitsPending = true;
+      }
       return;
     }
     limitsInFlight = true;
+    manualLimitsInFlight = interactive;
     postStatusOnly();
     let updated = false;
     try {
-      const limits = await getAllLimits();
+      const limits = await getAllLimits({ grokBotInteractive: interactive });
       if (disposed) {
         return;
       }
@@ -143,11 +152,18 @@ function activate(context) {
       // Keep lastLimits if an unexpected top-level error occurs.
     } finally {
       limitsInFlight = false;
+      manualLimitsInFlight = false;
+      const retry = manualLimitsPending
+        && (!updated || lastLimits.find((item) => item.provider === 'grok-bot')?.status !== 'ok');
+      manualLimitsPending = false;
       if (!disposed) {
         updateStatusBar();
         postLimitsUpdate();
         if (updated) {
           persistSnapshot();
+        }
+        if (retry) {
+          void refreshLimits(true);
         }
       }
     }
@@ -181,8 +197,8 @@ function activate(context) {
     }
   }
 
-  function refreshAll() {
-    void refreshLimits();
+  function refreshAll(interactive = false) {
+    void refreshLimits(interactive);
     void refreshTokens();
   }
 
@@ -222,7 +238,7 @@ function activate(context) {
           return;
         }
         if (msg.type === 'refresh') {
-          refreshAll();
+          refreshAll(true);
         } else if (msg.type === 'tokensToggle') {
           tokensOpen = Boolean(msg.open);
         } else if (msg.type === 'ready') {
@@ -257,7 +273,7 @@ function activate(context) {
   });
 
   const refreshCmd = vscode.commands.registerCommand(CMD_REFRESH, () => {
-    refreshAll();
+    refreshAll(true);
   });
 
   const focusCmd = vscode.commands.registerCommand(CMD_FOCUS, async () => {

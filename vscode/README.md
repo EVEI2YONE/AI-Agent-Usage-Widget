@@ -17,6 +17,14 @@ Zero npm dependencies, plain CommonJS, no build step.
 - **Independent refreshes**: Plan limits render as soon as they arrive; token log scanning runs separately and never delays limits. Duplicate concurrent refreshes of the same kind are skipped.
 - **State preservation**: The `<details>` open/closed state and last fetched data persist across refreshes and when hiding/re-showing the view.
 
+## Grok Bot on Windows
+
+The Grok Bot card uses the optional Grok Bot desktop bridge. Open the Grok Bot desktop app in the same Windows session as VS Code. The extension runs `grokbot.exe usage --summary --json` and looks for the bridge at `%LOCALAPPDATA%\Programs\Grok Bot Bridge\grokbot.exe` or on `PATH`. Set `GROKBOT_CLI_PATH` to the full executable path to use a different installation.
+
+The **Refresh Agent Usage** command or the panel's refresh button may briefly bring Grok Bot to the foreground. Automatic refresh runs in the background.
+
+When the bridge reports only the plan and weekly percentage, the card shows those values and omits reset and limit details. A failed refresh can show the last reported weekly percentage as stale and hides the live meter. If the bridge is missing or there is no prior reading to show after a failed refresh, the card shows unavailable or an error.
+
 ## Commands & Settings
 
 - `Agent Usage: Refresh Agent Usage` (`agentUsageWidget.refresh`) — refreshes limits and token usage immediately.
