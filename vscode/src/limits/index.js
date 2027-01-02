@@ -4,6 +4,8 @@ const claude = require('./claude');
 const codex = require('./codex');
 const antigravity = require('./antigravity');
 const grok = require('./grok');
+const grokBot = require('./grok-bot');
+const copilot = require('./copilot');
 const { normalizeOptions, conciseError, makeSnapshot } = require('./shared');
 
 const PROVIDERS = [
@@ -11,6 +13,8 @@ const PROVIDERS = [
   { provider: 'codex', label: 'OpenAI Codex', mod: codex },
   { provider: 'antigravity', label: 'Antigravity', mod: antigravity },
   { provider: 'grok', label: 'Grok', mod: grok },
+  { provider: 'grok-bot', label: 'Grok Bot', mod: grokBot },
+  { provider: 'copilot', label: 'GitHub Copilot', mod: copilot },
 ];
 
 async function getAllLimits(options) {

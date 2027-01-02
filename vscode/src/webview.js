@@ -157,7 +157,7 @@ function formatStatusBarText(limits) {
   }
   const byProvider = new Map();
   for (const item of limits) {
-    if (item && item.provider) {
+    if (item && item.provider && item.provider !== 'grok-bot' && item.provider !== 'copilot') {
       byProvider.set(item.provider, item);
     }
   }
@@ -202,6 +202,7 @@ function formatStatusBarTooltip(limits, lastUpdated) {
       const winSummary = Array.isArray(snap.windows) && snap.windows.length > 0
         ? snap.windows
             .map((w) => {
+              if (w.usedPercent === null) return `${w.label || w.id} (${w.detail || (w.stale ? 'stale' : 'unknown')})`;
               const pct = formatPercent(getWindowUsedPercent(w));
               return `${w.label || w.id} ${pct}${w.stale ? ' (stale)' : ''}`;
             })
@@ -220,7 +221,7 @@ function formatStatusBarTooltip(limits, lastUpdated) {
   return lines.join('\n');
 }
 
-function renderWindowRow(win) {
+function renderWindowRow(win, hideStaleMeter = false) {
   const pct = getWindowUsedPercent(win);
   const pctText = formatPercent(pct);
   const pctAttr = String(Math.round(pct * 100) / 100);
@@ -229,6 +230,7 @@ function renderWindowRow(win) {
   const label = win && (win.label || win.id) ? String(win.label || win.id) : 'Window';
   const detail = win && typeof win.detail === 'string' && win.detail.trim() ? win.detail.trim() : null;
   const staleBadge = win && win.stale ? '<span class="badge badge-stale">Stale</span>' : '';
+  const showMeter = win?.usedPercent !== null && !(hideStaleMeter && win && win.stale);
 
   const metaParts = [];
   if (detail) {
@@ -245,11 +247,11 @@ function renderWindowRow(win) {
     '<div class="limit-window">',
     '  <div class="win-header">',
     `    <span class="win-label">${escapeHtml(label)}${staleBadge}</span>`,
-    `    <span class="win-pct level-${escapeHtml(level)}">${escapeHtml(pctText)}</span>`,
+    showMeter ? `    <span class="win-pct level-${escapeHtml(level)}">${escapeHtml(pctText)}</span>` : '',
     '  </div>',
-    `  <div class="bar-track" role="progressbar" aria-label="${escapeHtml(label)}" aria-valuenow="${escapeHtml(pctAttr)}" aria-valuemin="0" aria-valuemax="100">`,
-    `    <div class="bar-fill bar-${escapeHtml(level)}" data-percent="${escapeHtml(pctAttr)}"></div>`,
-    '  </div>',
+    showMeter ? `  <div class="bar-track" role="progressbar" aria-label="${escapeHtml(label)}" aria-valuenow="${escapeHtml(pctAttr)}" aria-valuemin="0" aria-valuemax="100">
+    <div class="bar-fill bar-${escapeHtml(level)}" data-percent="${escapeHtml(pctAttr)}"></div>
+  </div>` : '',
     metaParts.length > 0 ? `  <div class="win-meta">${metaParts.join('')}</div>` : '',
     '</div>',
   ]
@@ -283,7 +285,7 @@ function renderProviderCard(snap) {
 
   const bodyParts = [];
   if (windows.length > 0) {
-    bodyParts.push(windows.map(renderWindowRow).join('\n'));
+    bodyParts.push(windows.map((win) => renderWindowRow(win, snap.provider === 'grok-bot')).join('\n'));
   } else if (status === 'ok') {
     bodyParts.push('<div class="muted small">No active limit windows.</div>');
   }
@@ -292,6 +294,13 @@ function renderProviderCard(snap) {
     bodyParts.push(`<div class="provider-error">${escapeHtml(snap.error)}</div>`);
   } else if (status !== 'ok') {
     bodyParts.push(`<div class="provider-error">${escapeHtml(status === 'unavailable' ? 'Unavailable' : 'Error loading limits')}</div>`);
+  }
+
+  const fallback = snap?.provider === 'grok-bot' ? snap.grokBuildFallback : null;
+  if (fallback) {
+    const reading = [fallback.plan, `${formatPercent(fallback.usedPercent)} weekly usage`, fallback.resetText]
+      .filter(Boolean).join(' · ');
+    bodyParts.push(`<div class="win-meta">Grok Build desktop · ${escapeHtml(reading)}. Shared quota with Grok Bot unverified.</div>`);
   }
 
   return [

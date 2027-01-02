@@ -4,6 +4,61 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const webview = require('../src/webview');
 
+test('Grok Bot is shown in the panel without adding a status bar meter', () => {
+  const bot = { provider: 'grok-bot', label: 'Grok Bot', status: 'unavailable', windows: [], error: 'Check Grok Bot Settings → Usage & billing for usage' };
+  const html = webview.renderLimitsSection([bot]);
+  assert.match(html, /Grok Bot/);
+  assert.match(html, /Usage &amp; billing/);
+  assert.equal(webview.formatStatusBarText([bot]), '');
+});
+
+test('Grok Bot renders date-only resets and hides the meter when displaying last reported usage', () => {
+  const weekly = { label: 'Weekly usage', usedPercent: 15.38, resetText: 'on Jan 7 (in 7 days)' };
+  const bot = { provider: 'grok-bot', plan: 'SuperGrok', status: 'ok', windows: [weekly] };
+  const html = webview.renderLimitsSection([bot]);
+  assert.match(html, /SuperGrok/);
+  assert.match(html, /aria-valuenow="15.38"/);
+  assert.match(html, /on Jan 7 \(in 7 days\)/);
+  assert.doesNotMatch(html, /data-reset-at=/);
+  assert.equal(webview.formatStatusBarText([bot]), '');
+
+  const stale = webview.renderLimitsSection([{
+    ...bot,
+    status: 'unavailable',
+    windows: [{ ...weekly, stale: true, resetText: null, detail: 'Last reported: 15.38% used' }],
+  }]);
+  assert.match(stale, /Last reported: 15.38% used/);
+  assert.doesNotMatch(stale, /role="progressbar"/);
+});
+
+test('Copilot renders known quotas and preserves unlimited and unknown without meters', () => {
+  const copilot = { provider: 'copilot', label: 'GitHub Copilot', status: 'ok', windows: [
+    { label: 'Chat', usedPercent: 2.1 },
+    { label: 'Completions', usedPercent: null, detail: 'Unlimited' },
+    { label: 'Premium interactions', usedPercent: null, detail: 'Usage unavailable' },
+    { label: 'Weekly', usedPercent: null, stale: true },
+  ] };
+  const html = webview.renderLimitsSection([copilot]);
+  assert.match(html, /GitHub Copilot/);
+  assert.match(html, /aria-label="Chat" aria-valuenow="2.1"/);
+  assert.match(html, /Unlimited/);
+  assert.match(html, /Usage unavailable/);
+  assert.match(html, /Weekly<span class="badge badge-stale">Stale/);
+  assert.equal((html.match(/role="progressbar"/g) || []).length, 1);
+  assert.doesNotMatch(webview.formatStatusBarTooltip([copilot]), /Completions 0%/);
+  assert.match(webview.formatStatusBarTooltip([copilot]), /Weekly \(stale\)/);
+});
+
+test('Grok Build fallback is source-labeled and does not add a Grok Bot meter', () => {
+  const html = webview.renderLimitsSection([{
+    provider: 'grok-bot', label: 'Grok Bot', status: 'unavailable', windows: [],
+    grokBuildFallback: { plan: 'Premium Active', usedPercent: 0, resetText: 'Weekly usage resets on Jan 7' },
+  }]);
+  assert.match(html, /Grok Build desktop · Premium Active · 0% weekly usage · Weekly usage resets on Jan 7/);
+  assert.match(html, /Shared quota with Grok Bot unverified/);
+  assert.doesNotMatch(html, /role="progressbar"/);
+});
+
 function sampleLimits() {
   return [
     {
@@ -458,6 +513,71 @@ test('refresh interval is clamped to 1..1440 minutes (non-finite -> 5) and decla
     Module._load = origLoad;
     delete require.cache[extPath];
   }
+});
+
+test('manual refresh queues one Grok Bot activation after a failed startup refresh', async (t) => {
+  const Module = require('node:module');
+  const extPath = require.resolve('../extension');
+  const disposable = { dispose() {} };
+  const calls = [];
+  const commands = new Map();
+  const bot = { provider: 'grok-bot', status: 'unavailable', windows: [] };
+  let finishStartup;
+  let finishManual;
+  const startup = new Promise((resolve) => { finishStartup = resolve; });
+  const manual = new Promise((resolve) => { finishManual = resolve; });
+  const fakeVscode = {
+    StatusBarAlignment: { Left: 1 },
+    window: {
+      createStatusBarItem: () => ({ ...disposable, show() {} }),
+      registerWebviewViewProvider: () => disposable,
+    },
+    commands: {
+      registerCommand(name, handler) {
+        commands.set(name, handler);
+        return disposable;
+      },
+    },
+    workspace: {
+      getConfiguration: () => ({ get: (_key, fallback) => fallback }),
+      onDidChangeConfiguration: () => disposable,
+    },
+  };
+  const originalLoad = Module._load;
+  t.mock.method(Module, '_load', function (request, parent, isMain) {
+    if (request === 'vscode') return fakeVscode;
+    if (parent?.filename === extPath) {
+      if (request === './src/limits') {
+        return {
+          getAllLimits(options) {
+            calls.push(options.grokBotInteractive);
+            return calls.length === 1 ? startup : manual;
+          },
+        };
+      }
+      if (request === './src/tokens') return { getTokenUsage: async () => null };
+      if (request === './src/snapshot') return { writeSnapshot: async () => {} };
+    }
+    return originalLoad.call(this, request, parent, isMain);
+  });
+  const context = { subscriptions: [] };
+  t.after(() => {
+    for (const subscription of context.subscriptions) subscription.dispose();
+    delete require.cache[extPath];
+  });
+  require('../extension').activate(context);
+  const refresh = commands.get('agentUsageWidget.refresh');
+  refresh();
+  refresh();
+  assert.deepEqual(calls, [false]);
+  finishStartup([bot]);
+  await startup;
+  assert.deepEqual(calls, [false, true]);
+
+  refresh();
+  finishManual([bot]);
+  await manual;
+  assert.deepEqual(calls, [false, true]);
 });
 
 test('tokens totals show unavailable when no reader succeeded and incomplete when some failed', () => {

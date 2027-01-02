@@ -17,6 +17,20 @@ Zero npm dependencies, plain CommonJS, no build step.
 - **Independent refreshes**: Plan limits render as soon as they arrive; token log scanning runs separately and never delays limits. Duplicate concurrent refreshes of the same kind are skipped.
 - **State preservation**: The `<details>` open/closed state and last fetched data persist across refreshes and when hiding/re-showing the view.
 
+## Grok Bot on Windows
+
+The Grok Bot card uses the optional Grok Bot desktop bridge. Open the Grok Bot desktop app in the same Windows session as VS Code. The extension runs `grokbot.exe usage --summary --json` and looks for the bridge at `%LOCALAPPDATA%\Programs\Grok Bot Bridge\grokbot.exe` or on `PATH`. Set `GROKBOT_CLI_PATH` to the full executable path to use a different installation.
+
+The **Refresh Agent Usage** command or the panel's refresh button may briefly bring Grok Bot to the foreground. Automatic refresh runs in the background.
+
+If Grok Bot usage is unavailable or stale, the card can show a separate Grok Build desktop reading from the optional `agent-team` skill reader `Read-GrokBuildVisibleUsage.ps1`. Leave **Settings → Plan & Usage** open in Grok Build for the reader to see it. The card labels this reading as Grok Build usage because it cannot verify that the accounts share a quota.
+
+When the bridge reports only the plan and weekly percentage, the card shows those values and omits reset and limit details. A failed refresh can show the last reported weekly percentage as stale and hides the live meter. If the bridge is missing or there is no prior reading to show after a failed refresh, the card shows unavailable or an error.
+
+## GitHub Copilot
+
+The card uses the optional read-only quota observer from the shared `agent-team` skill, at `skills/agent-team/scripts/copilot-usage/read.mjs` inside `CODEX_HOME` (default `~/.codex`). It needs the observer's installed dependencies, a supported Node.js runtime (20.19.x or newer 20.x, or 22.12 and later), and an existing authenticated Copilot session. The card shows percentage used for reported quotas and labels unknown and unlimited quotas separately.
+
 ## Commands & Settings
 
 - `Agent Usage: Refresh Agent Usage` (`agentUsageWidget.refresh`) — refreshes limits and token usage immediately.
