@@ -260,6 +260,24 @@ function renderWindowRow(win, hideStaleMeter = false) {
 }
 
 function renderProviderCard(snap) {
+  if (snap?.provider === 'grok-bot') {
+    const { grokBuildFallback: fallback } = snap;
+    snap = { ...snap, label: 'Grok Bot/Build' };
+    if (fallback && (snap.status !== 'ok' || !snap.windows?.some((win) => !win.stale))) {
+      snap = {
+        ...snap,
+        status: 'ok',
+        plan: fallback.plan,
+        sourceAgeSec: null,
+        error: null,
+        windows: [{
+          label: 'Weekly usage',
+          usedPercent: fallback.usedPercent,
+          detail: fallback.resetText,
+        }],
+      };
+    }
+  }
   const label = snap && (snap.label || SHORT_LABELS[snap.provider] || snap.provider)
     ? String(snap.label || SHORT_LABELS[snap.provider] || snap.provider)
     : 'Provider';
@@ -294,13 +312,6 @@ function renderProviderCard(snap) {
     bodyParts.push(`<div class="provider-error">${escapeHtml(snap.error)}</div>`);
   } else if (status !== 'ok') {
     bodyParts.push(`<div class="provider-error">${escapeHtml(status === 'unavailable' ? 'Unavailable' : 'Error loading limits')}</div>`);
-  }
-
-  const fallback = snap?.provider === 'grok-bot' ? snap.grokBuildFallback : null;
-  if (fallback) {
-    const reading = [fallback.plan, `${formatPercent(fallback.usedPercent)} weekly usage`, fallback.resetText]
-      .filter(Boolean).join(' · ');
-    bodyParts.push(`<div class="win-meta">Grok Build desktop · ${escapeHtml(reading)}. Shared quota with Grok Bot unverified.</div>`);
   }
 
   return [

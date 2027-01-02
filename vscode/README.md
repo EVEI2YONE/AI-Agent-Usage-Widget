@@ -23,7 +23,7 @@ The Grok Bot card uses the optional Grok Bot desktop bridge. Open the Grok Bot d
 
 The **Refresh Agent Usage** command or the panel's refresh button may briefly bring Grok Bot to the foreground. Automatic refresh runs in the background.
 
-If Grok Bot usage is unavailable or stale, the card can show a separate Grok Build desktop reading from the optional `agent-team` skill reader `Read-GrokBuildVisibleUsage.ps1`. Leave **Settings → Plan & Usage** open in Grok Build for the reader to see it. The card labels this reading as Grok Build usage because it cannot verify that the accounts share a quota.
+The **Grok Bot/Build** card uses a current Grok Bot reading when available. If that reading is unavailable or stale, the card can show the Grok Build desktop plan, weekly usage, and reported reset from the optional `agent-team` skill reader `Read-GrokBuildVisibleUsage.ps1`. Leave **Settings → Plan & Usage** open in Grok Build for the reader to see it.
 
 When the bridge reports only the plan and weekly percentage, the card shows those values and omits reset and limit details. A failed refresh can show the last reported weekly percentage as stale and hides the live meter. If the bridge is missing or there is no prior reading to show after a failed refresh, the card shows unavailable or an error.
 
