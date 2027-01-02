@@ -23,9 +23,9 @@ The Grok Bot card uses the optional Grok Bot desktop bridge. Open the Grok Bot d
 
 The **Refresh Agent Usage** command or the panel's refresh button may briefly bring Grok Bot to the foreground. Automatic refresh runs in the background.
 
-The **Grok Bot/Build** card uses a current Grok Bot reading when available. If that reading is unavailable or stale, the card can show the Grok Build desktop plan, weekly usage, and reported reset from the optional `agent-team` skill reader `Read-GrokBuildVisibleUsage.ps1`. Leave **Settings → Plan & Usage** open in Grok Build for the reader to see it.
+The **Grok** card keeps Grok Bot and Grok Build as separate entries. Grok Build calls the same signed-in Plan & Usage requests the desktop app uses: `GetCurrentPeriodUsage` and `GetPlanInfo`. That reading works while Grok Build is closed, as long as the desktop app is installed and signed in.
 
-When the bridge reports only the plan and weekly percentage, the card shows those values and omits reset and limit details. A failed refresh can show the last reported weekly percentage as stale and hides the live meter. If the bridge is missing or there is no prior reading to show after a failed refresh, the card shows unavailable or an error.
+When the bridge reports only the plan and weekly percentage, the Grok Bot entry shows those values and omits reset and limit details. A failed Grok Bot refresh can show the last reported weekly percentage as stale and hides the live meter. If the bridge is missing or there is no prior reading to show after a failed refresh, the Grok Bot entry shows unavailable or an error.
 
 ## GitHub Copilot
 
@@ -86,7 +86,7 @@ One-line prompt to paste to another agent:
 
 ## Privacy
 
-- Never reads credential/token files and never calls HTTP APIs directly.
+- Grok Build usage decrypts the desktop access token in memory and calls the Plan & Usage Dashboard RPCs. The token is not stored or displayed.
 - Never reads, stores, or displays prompt/message text or emails.
 
 ## Install
